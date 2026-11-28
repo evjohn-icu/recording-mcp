@@ -42,19 +42,24 @@ type WorldlineSemanticSuggestion struct {
 	ReviewStatus          string              `json:"review_status,omitempty"`
 	SuggestionID          string              `json:"suggestion_id"`
 	RecordedAt            *time.Time          `json:"recorded_at,omitempty"`
+	CrossThread           bool                `json:"cross_thread,omitempty"`
+	EarlierTitle          string              `json:"earlier_topic_title,omitempty"`
+	LaterTitle            string              `json:"later_topic_title,omitempty"`
 }
 
 type worldlineSemanticSummary struct {
-	Status             string
-	CandidatePairCount int
-	PairCount          int
-	SuggestionCount    int
-	Truncated          bool
-	Model              string
-	WeightsVersion     string
-	CompletedPairCount int
-	RemainingPairCount int
-	FailedPairCount    int
+	Status                string
+	CandidatePairCount    int
+	PairCount             int
+	SuggestionCount       int
+	Truncated             bool
+	Model                 string
+	WeightsVersion        string
+	CompletedPairCount    int
+	RemainingPairCount    int
+	FailedPairCount       int
+	CandidateStatus       string
+	SupplementalPairCount int
 }
 
 type semanticPair struct {
@@ -65,6 +70,9 @@ type semanticPair struct {
 	MentionedAt       *time.Time           `json:"-"`
 	Earlier           semanticPairEvidence `json:"earlier"`
 	Later             semanticPairEvidence `json:"later"`
+	CrossThread       bool                 `json:"cross_thread,omitempty"`
+	EarlierTitle      string               `json:"earlier_topic_title,omitempty"`
+	LaterTitle        string               `json:"later_topic_title,omitempty"`
 }
 
 type semanticPairEvidence struct {
@@ -91,7 +99,10 @@ func (s *WorldlineService) evaluateWorldlineSemantics(ctx context.Context, scope
 	if s.DecisionEngine == nil {
 		return worldlineSemanticSummary{Status: "not_configured"}, nil
 	}
-	pairs, totalCandidates := collectWorldlineSemanticPairs(topics, maxWorldlineSemanticPairs)
+	pairs, totalCandidates, candidateStatus, supplemental := s.collectSemanticPairCandidates(ctx, topics, maxWorldlineSemanticPairs)
+	if err := ctx.Err(); err != nil {
+		return worldlineSemanticSummary{}, err
+	}
 	if len(pairs) == 0 {
 		return worldlineSemanticSummary{Status: "no_candidates", CandidatePairCount: totalCandidates}, nil
 	}
@@ -112,10 +123,17 @@ func (s *WorldlineService) evaluateWorldlineSemantics(ctx context.Context, scope
 			SourceSnapshotVersion string       `json:"source_snapshot_version"`
 			Pair                  semanticPair `json:"pair"`
 		}{scope, sourceSnapshotVersion, pair})
+		if pair.CrossThread {
+			value, e := worldlinePairState(scope, pair)
+			if e != nil {
+				return worldlineSemanticSummary{}, e
+			}
+			state = []byte(value)
+		}
 		if err != nil {
 			return worldlineSemanticSummary{}, err
 		}
-		result, err := s.DecisionEngine.Evaluate(callCtx, string(state), []decision.Question{worldlineSemanticQuestion(pair.ID)})
+		result, err := s.DecisionEngine.Evaluate(callCtx, string(state), []decision.Question{worldlineQuestionForPair(pair)})
 		if err != nil {
 			return worldlineSemanticSummary{}, fmt.Errorf("worldline semantic evaluation: %w", err)
 		}
@@ -196,6 +214,10 @@ func (s *WorldlineService) evaluateWorldlineSemantics(ctx context.Context, scope
 			semanticStatus = "insufficient_evidence"
 		}
 		structured := map[string]any{"scope": scope, "origin": "worldline", "semantic_status": semanticStatus, "relation": item.answer.Choice, "confidence": item.answer.Confidence, "distribution": distribution, "model": item.model, "weights_version": item.weights, "input_hash": item.inputHash, "source_snapshot_version": sourceSnapshotVersion, "identity_status": item.pair.IdentityStatus, "candidate_pair_id": item.pair.ID, "source_subjects": subjects, "thread_id": item.pair.ThreadID(), "entry_id": item.pair.Later.EntryID, "source_claim_ids": []string{item.pair.Earlier.ClaimID, item.pair.Later.ClaimID}, "source_note_ids": notes, "source_note_versions": versions, "references": refsValidated, "earlier_claim_id": item.pair.Earlier.ClaimID, "later_claim_id": item.pair.Later.ClaimID, "earlier_references": evidenceStrings(earlierRefs), "later_references": evidenceStrings(laterRefs), "earlier_source_note_ids": earlierNotes, "later_source_note_ids": laterNotes, "earlier_source_note_versions": earlierVersions, "later_source_note_versions": laterVersions, "reason": "decision_engine_pairwise_relation_suggestion; human review required"}
+		structured["rubric_version"] = worldlinePairRubric(item.pair)
+		structured["cross_thread"] = item.pair.CrossThread
+		structured["earlier_topic_title"] = item.pair.EarlierTitle
+		structured["later_topic_title"] = item.pair.LaterTitle
 		events = append(events, plane.Event{ID: id, Type: "worldline.semantic", Timestamp: now, ObservedAt: now, Source: "local-web", Content: "semantic relation suggestion; review required", Confidence: item.answer.Confidence, StructuredData: structured})
 		suggestions++
 	}
@@ -212,7 +234,7 @@ func (s *WorldlineService) evaluateWorldlineSemantics(ctx context.Context, scope
 			return worldlineSemanticSummary{}, err
 		}
 	}
-	return worldlineSemanticSummary{Status: "evaluated", CandidatePairCount: totalCandidates, PairCount: len(pairs), SuggestionCount: suggestions, Truncated: totalCandidates > len(pairs), Model: model, WeightsVersion: weights}, nil
+	return worldlineSemanticSummary{Status: "evaluated", CandidateStatus: candidateStatus, SupplementalPairCount: supplemental, CandidatePairCount: totalCandidates, PairCount: len(pairs), SuggestionCount: suggestions, Truncated: totalCandidates > len(pairs), Model: model, WeightsVersion: weights}, nil
 }
 
 type worldlineModelIdentity interface {
@@ -325,7 +347,7 @@ func (s *WorldlineService) runDurableWorldlinePairsGuarded(ctx context.Context, 
 					cancel()
 					return worldlineSemanticSummary{}, e
 				}
-				result, e := s.DecisionEngine.Evaluate(batchCtx, state, []decision.Question{worldlineSemanticQuestion(pair.ID)})
+				result, e := s.DecisionEngine.Evaluate(batchCtx, state, []decision.Question{worldlineQuestionForPair(pair)})
 				if e != nil {
 					_ = s.recordDurablePairFailure(ctx, scope, jobID, attempt, index, pair, "evaluation_failed")
 					cancel()
@@ -412,12 +434,12 @@ func worldlinePairState(scope string, pair semanticPair) (string, error) {
 		Scope         string       `json:"scope"`
 		RubricVersion string       `json:"rubric_version"`
 		Pair          semanticPair `json:"pair"`
-	}{scope, worldlineSemanticRubricVersion, pair})
+	}{scope, worldlinePairRubric(pair), pair})
 	return string(state), err
 }
 
 func worldlinePairCacheKey(pair semanticPair, model, weights string) string {
-	return worldlinePairCacheKeyForRubric(pair, model, weights, worldlineSemanticRubricVersion)
+	return worldlinePairCacheKeyForRubric(pair, model, weights, worldlinePairRubric(pair))
 }
 
 func worldlinePairCacheKeyForRubric(pair semanticPair, model, weights, rubric string) string {
@@ -495,6 +517,10 @@ func (s *WorldlineService) persistDurablePairResult(ctx context.Context, scope, 
 		status = "insufficient_evidence"
 	}
 	structure := map[string]any{"scope": scope, "origin": "worldline", "semantic_status": status, "relation": answer.Choice, "confidence": answer.Confidence, "distribution": answer.Distribution, "model": result.Model, "weights_version": result.Weights, "input_hash": result.InputHash, "rubric_version": worldlineSemanticRubricVersion, "identity_status": result.Pair.IdentityStatus, "candidate_pair_id": result.Pair.ID, "thread_id": result.Pair.ThreadID(), "entry_id": result.Pair.Later.EntryID, "source_claim_ids": []string{result.Pair.Earlier.ClaimID, result.Pair.Later.ClaimID}, "source_note_ids": mapKeys(notes), "source_note_versions": notes, "references": refsCopy, "source_subjects": subjects, "earlier_claim_id": result.Pair.Earlier.ClaimID, "later_claim_id": result.Pair.Later.ClaimID, "earlier_references": evidenceStrings(result.Pair.Earlier.SourceRefs), "later_references": evidenceStrings(result.Pair.Later.SourceRefs), "reason": "decision_engine_pairwise_relation_suggestion; human review required"}
+	structure["rubric_version"] = worldlinePairRubric(result.Pair)
+	structure["cross_thread"] = result.Pair.CrossThread
+	structure["earlier_topic_title"] = result.Pair.EarlierTitle
+	structure["later_topic_title"] = result.Pair.LaterTitle
 	suggestionID := "wl-semantic-" + shortHash(scope+"\x00"+key+"\x00"+semanticEventID(scope, result.Pair.ID, result.InputHash, result.Model, result.Weights, answer))
 	suggestion := plane.Event{ID: suggestionID, Type: "worldline.semantic", Timestamp: now, ObservedAt: now, Source: "local-web", Content: "semantic relation suggestion; review required", Confidence: answer.Confidence, StructuredData: structure}
 	return appendSemanticEventsWithCheck(ctx, []plane.Event{cacheEvent, suggestion}, func(c context.Context, es []plane.Event) error { _, err := s.Time.Events.Ingest(c, es); return err }, func(c context.Context) error {
@@ -948,21 +974,31 @@ func (s *WorldlineService) applySemanticSuggestions(ctx context.Context, scope s
 		if entry == nil {
 			continue
 		}
-		prior, ok := latest[entryID]
+		pairID, _ := event.StructuredData["candidate_pair_id"].(string)
+		if pairID == "" {
+			continue
+		}
+		key := entryID + "\x00" + pairID
+		prior, ok := latest[key]
 		if !ok || eventRecordedAfter(event, prior) {
-			latest[entryID] = event
+			latest[key] = event
 		}
 	}
-	for entryID, event := range latest {
+	for _, event := range latest {
+		entryID, _ := event.StructuredData["entry_id"].(string)
 		entry := byEntry[entryID]
 		suggestion := semanticSuggestionFromEvent(event, claimsByID)
 		if review, ok := reviews[event.ID]; ok {
 			status, _ := review.StructuredData["decision"].(string)
 			suggestion.ReviewStatus = status
-			suggestion.SuggestionID = event.ID
 			suggestion.RequiresReview = semanticReviewRequiresReview(status)
 		}
-		entry.SemanticSuggestion = suggestion
+		entry.SemanticSuggestions = append(entry.SemanticSuggestions, suggestion)
+	}
+	for _, entry := range byEntry {
+		sort.Slice(entry.SemanticSuggestions, func(i, j int) bool {
+			return entry.SemanticSuggestions[i].CandidatePairID < entry.SemanticSuggestions[j].CandidatePairID
+		})
 	}
 	return nil
 }
@@ -1034,6 +1070,9 @@ func semanticSuggestionFromEvent(event plane.Event, claimsByID map[string]Worldl
 	identity, _ := data["identity_status"].(string)
 	pairID, _ := data["candidate_pair_id"].(string)
 	suggestion := &WorldlineSemanticSuggestion{Status: status, Relation: relation, Confidence: confidence, Distribution: distribution, Model: model, WeightsVersion: weights, InputHash: inputHash, SourceSnapshotVersion: snapshot, SourceClaimIDs: claimIDs, SourceEvidence: evidence, IdentityStatus: identity, CandidatePairID: pairID, Reason: reason, RequiresReview: true, SuggestionID: event.ID, RecordedAt: recorded}
+	suggestion.CrossThread, _ = data["cross_thread"].(bool)
+	suggestion.EarlierTitle, _ = data["earlier_topic_title"].(string)
+	suggestion.LaterTitle, _ = data["later_topic_title"].(string)
 	if len(claimIDs) >= 2 {
 		if claim, ok := claimsByID[claimIDs[0]]; ok {
 			suggestion.EarlierSummary = claim.Summary

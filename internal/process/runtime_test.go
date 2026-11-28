@@ -97,8 +97,9 @@ func TestHeartbeatCapabilities(t *testing.T) {
 	db := newDB(t)
 	now := time.Now()
 	if err := WriteHeartbeat(context.Background(), db, Heartbeat{
-		WorkerID: "w-cap", PID: 7, Stages: []string{"ingest", "asr"},
+		WorkerID: "w-cap", PID: 7, Stages: []string{"ingest", "asr", "consolidate"},
 		GeneratorEnabled: false, ASRProvider: "doubao", ASRAvailable: true, EmbedProvider: "hash",
+		ConsolidateEnabled: true, ConsolidateAvailable: true,
 	}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +113,25 @@ func TestHeartbeatCapabilities(t *testing.T) {
 	h := got[0]
 	if h.ASRProvider != "doubao" || !h.ASRAvailable || h.EmbedProvider != "hash" {
 		t.Fatalf("capabilities=%+v", h)
+	}
+	if !h.ConsolidateEnabled || !h.ConsolidateAvailable {
+		t.Fatalf("consolidate capability lost on read: %+v", h)
+	}
+
+	// Availability is reported per stage: a configured generator without the
+	// claimed consolidate stage stays enabled but unavailable.
+	if err := WriteHeartbeat(context.Background(), db, Heartbeat{
+		WorkerID: "w-cap", PID: 7, Stages: []string{"ingest", "asr"},
+		ConsolidateEnabled: true, ConsolidateAvailable: false,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ReadHeartbeats(context.Background(), db, now.Add(time.Second), 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got[0].ConsolidateEnabled || got[0].ConsolidateAvailable {
+		t.Fatalf("stageless consolidate heartbeat=%+v", got[0])
 	}
 
 	// A row written before migration v20 keeps the column defaults.
@@ -128,6 +148,9 @@ func TestHeartbeatCapabilities(t *testing.T) {
 		if h.WorkerID == "legacy" {
 			if h.ASRProvider != "" || h.ASRAvailable || h.EmbedProvider != "" {
 				t.Fatalf("legacy defaults=%+v", h)
+			}
+			if h.ConsolidateEnabled || h.ConsolidateAvailable {
+				t.Fatalf("legacy consolidate defaults=%+v", h)
 			}
 			return
 		}

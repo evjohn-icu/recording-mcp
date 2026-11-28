@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -23,6 +24,7 @@ import (
 
 	"recordingmcp/internal/audioanalysis"
 	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/consolidate"
 	"recordingmcp/internal/decision"
 	"recordingmcp/internal/generate"
 	"recordingmcp/internal/ingest"
@@ -46,7 +48,7 @@ func run() error {
 	dbPath := flag.String("db", "", "path to the SQLite database (required)")
 	profileCLI := profile.RegisterCLI(flag.CommandLine)
 	workerID := flag.String("worker-id", defaultWorkerID(), "worker identity recorded on claims")
-	stages := flag.String("stages", "ingest,asr,extract,publish,curate,embed", "comma-separated stage names to claim")
+	stages := flag.String("stages", "ingest,asr,extract,publish,curate,embed,consolidate", "comma-separated stage names to claim")
 	worldlineEventsDB := flag.String("worldline-events-db", "", "explicit event-plane path required for worldline jobs using a legacy database")
 	worldlineDecisionURL := flag.String("worldline-decision-url", "", "loopback JEV endpoint used for Worldline private-source relation analysis")
 	worldlineDecisionModel := flag.String("worldline-decision-model", "jev-style-2b-v2", "JEV model for Worldline relation analysis")
@@ -63,6 +65,11 @@ func run() error {
 	generatorTemperature := flag.Float64("generator-temperature", -1, "sampling temperature sent to the generator; negative = omit the field from the request")
 	generatorKeyEnv := flag.String("generator-key-env", "GENERATOR_API_KEY", "environment variable holding the generator API key")
 	generatorTimeout := flag.Duration("generator-timeout", 180*time.Second, "HTTP timeout for the openai generator")
+	consolidateGenerator := flag.String("consolidate-generator", "off", "cross-session consolidation generator: off|synthetic|openai; off disables consolidation maintenance and enqueueing")
+	consolidateURL := flag.String("consolidate-url", "", "OpenAI-compatible chat completions endpoint used by the openai consolidation generator")
+	consolidateModel := flag.String("consolidate-model", "glm-5.3-flash", "consolidation model name recorded on proposed summaries")
+	consolidateKeyEnv := flag.String("consolidate-key-env", "CONSOLIDATE_API_KEY", "environment variable holding the consolidation API key")
+	consolidateTimeout := flag.Duration("consolidate-timeout", 60*time.Second, "HTTP timeout for the openai consolidation generator")
 	curatorCommand := flag.String("curator-command", "", "shell command running one curation pass; it must write proposals to $CONTEXT_PROPOSALS and may read $CONTEXT_DB. Empty completes curate jobs as skipped")
 	curatorTimeout := flag.Duration("curator-timeout", 15*time.Minute, "timeout for one curator command run")
 	curatorModel := flag.String("curator-model", "curator", "model identifier recorded on memory links written by the curate stage")
@@ -154,9 +161,15 @@ func run() error {
 		return err
 	}
 
+	consolidateGen, err := buildConsolidateGenerator(*consolidateGenerator, *consolidateURL, *consolidateModel, *consolidateKeyEnv, *consolidateTimeout)
+	if err != nil {
+		return err
+	}
+
 	executorName := strings.ToLower(strings.TrimSpace(*executor))
 	generatorChoice := strings.ToLower(strings.TrimSpace(*generatorName))
-	if err := validateRealMode(executorName, generatorChoice, *allowSynthetic); err != nil {
+	consolidateChoice := strings.ToLower(strings.TrimSpace(*consolidateGenerator))
+	if err := validateRealMode(executorName, generatorChoice, consolidateChoice, *allowSynthetic); err != nil {
 		return err
 	}
 	if executorName == "synthetic" {
@@ -273,7 +286,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	inner, err := buildExecutor(*executor, db, store, *decisionURL, *decisionModel, gen, *syntheticDelay, absDBPath, *curatorCommand, *curatorModel, *curatorTimeout, embedProviderImpl, importer, audioCfg, audioCfgPath, audioStages, audioStore)
+	inner, err := buildExecutor(*executor, db, store, *decisionURL, *decisionModel, gen, *syntheticDelay, absDBPath, *curatorCommand, *curatorModel, *curatorTimeout, embedProviderImpl, importer, audioCfg, audioCfgPath, audioStages, audioStore, consolidateGen, *consolidateModel)
 	if err != nil {
 		return err
 	}
@@ -289,6 +302,18 @@ func run() error {
 			logger.Printf("context-worker: audio stage recovery: %v", err)
 		}
 	}
+	// runConsolidateScan drives consolidate.ScanAuto: the fair, capped sweep
+	// over auto_maintain registrations. It only runs when the consolidate
+	// stage is enabled and a consolidation generator is configured; with the
+	// generator off nothing is ever enqueued automatically.
+	runConsolidateScan := func(ctx context.Context, now time.Time) {
+		if !consolidateAutoScanEnabled(consolidateGen, jobStages) {
+			return
+		}
+		if _, err := consolidate.ScanAuto(ctx, db, store, now, 10); err != nil {
+			logger.Printf("context-worker: consolidate scan: %v", err)
+		}
+	}
 	if containsStage(jobStages, "worldline") {
 		scope, eventsPath, e := profileCLI.WorldlinePlane(*dbPath, *worldlineEventsDB)
 		if e != nil {
@@ -301,7 +326,11 @@ func run() error {
 				return fmt.Errorf("worldline decision: %w", e)
 			}
 		}
-		inner = routeWorldlineJobs(inner, &WorldlineJobExecutor{Store: store, Scope: scope, EventsPath: eventsPath, Engine: worldlineEngine})
+		var worldlineSemantic semantic.SemanticRetriever
+		if embedProviderImpl != nil && embedProviderImpl.ID() != "hash-ngram-v1" {
+			worldlineSemantic = &semantic.SQLiteRetriever{DB: db, Provider: embedProviderImpl}
+		}
+		inner = routeWorldlineJobs(inner, &WorldlineJobExecutor{Store: store, Scope: scope, EventsPath: eventsPath, Engine: worldlineEngine, Semantic: worldlineSemantic})
 	}
 
 	cfg := worker.Config{
@@ -320,20 +349,26 @@ func run() error {
 	if localASR {
 		gpuName, vramTotal, vramFree = cloudsync.GPUInfo()
 	}
+	// ConsolidateEnabled reports the configured consolidation generator (non
+	// off); ConsolidateAvailable requires both that generator and the stage
+	// actually registered on this worker.
+	consolidateEnabled := consolidateGen != nil
 	heartbeat := process.Heartbeat{
-		WorkerID:         cfg.WorkerID,
-		PID:              os.Getpid(),
-		Stages:           cfg.Stages,
-		GeneratorEnabled: gen != nil,
-		ASRProvider:      strings.TrimSpace(*asrProvider),
-		ASRAvailable:     transcriber != nil && containsStage(jobStages, "asr") && asrInitError == "",
-		GPUName:          gpuName,
-		VRAMTotalMB:      vramTotal,
-		VRAMFreeMB:       vramFree,
-		ASRDevice:        strings.TrimSpace(*asrDevice),
-		ASRDtype:         strings.TrimSpace(*asrDtype),
-		ASRError:         asrInitError,
-		EmbedProvider:    strings.TrimSpace(*embedProvider),
+		WorkerID:             cfg.WorkerID,
+		PID:                  os.Getpid(),
+		Stages:               cfg.Stages,
+		GeneratorEnabled:     gen != nil,
+		ASRProvider:          strings.TrimSpace(*asrProvider),
+		ASRAvailable:         transcriber != nil && containsStage(jobStages, "asr") && asrInitError == "",
+		GPUName:              gpuName,
+		VRAMTotalMB:          vramTotal,
+		VRAMFreeMB:           vramFree,
+		ASRDevice:            strings.TrimSpace(*asrDevice),
+		ASRDtype:             strings.TrimSpace(*asrDtype),
+		ASRError:             asrInitError,
+		EmbedProvider:        strings.TrimSpace(*embedProvider),
+		ConsolidateEnabled:   consolidateEnabled,
+		ConsolidateAvailable: consolidateEnabled && containsStage(jobStages, "consolidate"),
 	}
 	if err := process.WriteHeartbeat(ctx, db, heartbeat, time.Now()); err != nil {
 		return fmt.Errorf("write worker heartbeat: %w", err)
@@ -344,6 +379,7 @@ func run() error {
 		}
 	}()
 	runAudioRecovery(ctx, time.Now())
+	runConsolidateScan(ctx, time.Now())
 
 	if *once {
 		ran, err := worker.RunOnce(ctx, cfg)
@@ -374,7 +410,7 @@ func run() error {
 		}()
 		logger.Printf("worker health endpoint listening on %s", addr)
 	}
-	logger.Printf("worker %s started stages=%v lease=%s poll=%s generator_enabled=%t", cfg.WorkerID, cfg.Stages, cfg.Lease, cfg.PollInterval, gen != nil)
+	logger.Printf("worker %s started stages=%v lease=%s poll=%s generator_enabled=%t consolidate_enabled=%t", cfg.WorkerID, cfg.Stages, cfg.Lease, cfg.PollInterval, gen != nil, consolidateGen != nil)
 	beatCtx, cancelBeat := context.WithCancel(ctx)
 	defer cancelBeat()
 	go func() {
@@ -389,6 +425,7 @@ func run() error {
 					logger.Printf("worker heartbeat failed: %v", err)
 				}
 				runAudioRecovery(beatCtx, now)
+				runConsolidateScan(beatCtx, now)
 			}
 		}
 	}()
@@ -406,10 +443,11 @@ func workerDSN(path string) string {
 }
 
 // buildExecutor selects the executor implementation named by --executor. The
-// pipeline executor routes extract, publish, curate and embed jobs to their
-// stage handlers; the curate handler runs the configured curator command and
-// stores the proposals it produces.
-func buildExecutor(name string, db *sql.DB, store *memory.Store, decisionURL, decisionModel string, gen generate.Generator, syntheticDelay time.Duration, dbPath, curatorCommand, curatorModel string, curatorTimeout time.Duration, embedProvider semantic.Provider, importer *ingest.Service, audioCfg *audioanalysis.Config, audioCfgPath string, audioStages map[string]*audioStage, audioStore *audioanalysis.Store) (worker.Executor, error) {
+// pipeline executor routes extract, publish, curate, embed and consolidate
+// jobs to their stage handlers; the curate handler runs the configured curator
+// command and stores the proposals it produces, while the consolidate handler
+// maintains cross-session consolidation registrations with its own generator.
+func buildExecutor(name string, db *sql.DB, store *memory.Store, decisionURL, decisionModel string, gen generate.Generator, syntheticDelay time.Duration, dbPath, curatorCommand, curatorModel string, curatorTimeout time.Duration, embedProvider semantic.Provider, importer *ingest.Service, audioCfg *audioanalysis.Config, audioCfgPath string, audioStages map[string]*audioStage, audioStore *audioanalysis.Store, consolidateGen consolidate.Generator, consolidateModel string) (worker.Executor, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "synthetic":
 		return worker.Synthetic{Delay: syntheticDelay}, nil
@@ -423,6 +461,10 @@ func buildExecutor(name string, db *sql.DB, store *memory.Store, decisionURL, de
 				Model:      decisionModel,
 				HTTPClient: &http.Client{Timeout: 30 * time.Second},
 			}
+		}
+		var curatorSemantic semantic.SemanticRetriever
+		if embedProvider != nil && embedProvider.ID() != "hash-ngram-v1" {
+			curatorSemantic = &semantic.SQLiteRetriever{DB: db, Provider: embedProvider}
 		}
 		stageMap := map[string]worker.Executor{
 			"ingest": &ingestStage{svc: importer, stage: "ingest"},
@@ -450,6 +492,13 @@ func buildExecutor(name string, db *sql.DB, store *memory.Store, decisionURL, de
 				Timeout:          curatorTimeout,
 				Model:            curatorModel,
 				ProcessorVersion: "curate-v1",
+				Semantic:         curatorSemantic,
+			},
+			"consolidate": &consolidate.Handler{
+				DB:        db,
+				Store:     store,
+				Generator: consolidateGen,
+				Model:     consolidateModel,
 			},
 		}
 		for capability, stage := range audioStages {
@@ -495,13 +544,47 @@ func buildGenerator(name, endpoint, model, keyEnv string, temperature *float64, 
 	}
 }
 
+// buildConsolidateGenerator selects the cross-session consolidation generator
+// named by --consolidate-generator. It is independent of the candidate
+// generator so consolidation can stay off while extraction runs, but reuses
+// the same provider shapes: "off" (or empty) returns nil and disables both
+// consolidation enqueueing and automatic maintenance.
+func buildConsolidateGenerator(name, endpoint, model, keyEnv string, timeout time.Duration) (consolidate.Generator, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "off":
+		return nil, nil
+	case "synthetic":
+		return consolidate.Synthetic{}, nil
+	case "openai":
+		if strings.TrimSpace(endpoint) == "" {
+			return nil, fmt.Errorf("--consolidate-url is required for the openai consolidation generator")
+		}
+		apiKey := ""
+		if strings.TrimSpace(keyEnv) != "" {
+			apiKey = os.Getenv(keyEnv)
+		}
+		return &consolidate.OpenAICompat{Config: generate.ChatConfig{
+			Endpoint:   endpoint,
+			APIKey:     apiKey,
+			Model:      model,
+			HTTPClient: &http.Client{Timeout: timeout},
+		}}, nil
+	default:
+		return nil, fmt.Errorf("unknown consolidation generator %q (want off, synthetic or openai)", name)
+	}
+}
+
 // validateRealMode guards against silently running placeholder analysis: the
 // synthetic generator fabricates candidates that look analysed but are not.
 // It is allowed only with --allow-synthetic, which is meant for demos and
-// tests.
-func validateRealMode(executor, generator string, allowSynthetic bool) error {
+// tests. The consolidation generator follows the same guard: a synthetic
+// consolidation looks like a real proposed summary.
+func validateRealMode(executor, generator, consolidateGenerator string, allowSynthetic bool) error {
 	if executor == "pipeline" && generator == "synthetic" && !allowSynthetic {
 		return fmt.Errorf("--generator synthetic produces placeholder candidates; pass --allow-synthetic for demos and tests only")
+	}
+	if executor == "pipeline" && consolidateGenerator == "synthetic" && !allowSynthetic {
+		return fmt.Errorf("--consolidate-generator synthetic produces placeholder consolidation summaries; pass --allow-synthetic for demos and tests only")
 	}
 	return nil
 }
@@ -593,6 +676,14 @@ func containsStage(stages []string, want string) bool {
 	return false
 }
 
+// consolidateAutoScanEnabled reports whether this worker may run the automatic
+// consolidation sweep: it needs both the registered consolidate stage and a
+// configured consolidation generator. With the generator off the worker never
+// scans, so off never enqueues auto-maintained consolidations.
+func consolidateAutoScanEnabled(consolidateGen consolidate.Generator, stages []string) bool {
+	return consolidateGen != nil && containsStage(stages, "consolidate")
+}
+
 func workerStages(raw string, profileSelected, explicitStages bool) []string {
 	stages := parseStages(raw)
 	if profileSelected && !explicitStages && !containsStage(stages, "worldline") {
@@ -649,10 +740,10 @@ type loggingExecutor struct {
 func (l *loggingExecutor) Execute(ctx context.Context, job process.Job) (string, error) {
 	l.logger.Printf("job=%s stage=%s attempt=%d/%d worker=%s start", job.ID, job.Stage, job.AttemptCount, job.MaxAttempts, job.WorkerID)
 	resultRef, err := l.inner.Execute(ctx, job)
-	if err != nil {
+	if err != nil && !errors.Is(err, worker.ErrFinalized) {
 		l.logger.Printf("job=%s stage=%s failed: %v", job.ID, job.Stage, err)
 		return resultRef, err
 	}
 	l.logger.Printf("job=%s stage=%s done result=%s", job.ID, job.Stage, resultRef)
-	return resultRef, nil
+	return resultRef, err
 }

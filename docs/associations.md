@@ -171,12 +171,13 @@ publish 提交后 `context-worker` 会自动入队一个 curate 任务（幂等�
 | `CONTEXT_DB` | 记忆库绝对路径；命令用它把 MCP 客户端指向同一个库 |
 | `CONTEXT_PROPOSALS` | 命令必须写入的提议文件路径（格式与 `context-associate --input` 相同） |
 | `CONTEXT_CURATE_CONVERSATION` / `CONTEXT_CURATE_VERSION` | 触发这次策展的会话与注释版本 |
+| `CONTEXT_CURATE_INPUT` | 私有临时目录中的 0600 `candidates.json`，版本 `curator-input-v1`；内置脚本必须读取并校验 |
 
-命令结束后由 worker 读取该文件，并执行与 `context-associate` 完全相同的校验与写入，结果引用形如 `curate:<version>+proposals:3+rejected:0+written:2`（`written` 只计新建或刷新的行，重放为 0，被拒过的行保持原判）。命令失败、超时（`--curator-timeout`，默认 15 分钟）、没有写出文件或 JSON 非法，都按可重试错误交回队列；未配置 `--curator-command` 时任务以 `curate:<version>+skipped:no-command` 成功结束，不写任何记录。
+命令结束后由 worker 在单一提交事务中复核来源快照、两端 topic、全部证据的 current speech 状态，写入 proposed links 并完成租约任务。来源改变或引用不再合格时以 `curate:<version>+skipped:source-changed` 完成，不写链接。外部 MCP 命令仍可在原 DB 范围调查，不要求使用本次 shortlist；公共 `context-associate` 校验契约保持原样。正常结果引用形如 `curate:<version>+proposals:3+rejected:0+written:2`。命令失败、超时、缺文件、JSON/输入非法按错误交回队列；未配置命令时在读取候选前返回 `skipped:no-command`。
 
 本仓库自带两条策展命令，与上一节手工配方的唯一区别是“谁把提议文件写出来”；校验、状态与复核规则完全一致：
 
-- `scripts/curator.py`：模型驱动的策展命令（默认 `doubao-seed-2.0-mini`——非推理、输出有界；推理型模型如 glm-5.3-flash 在此判断形态下思考不封顶、会烧光输出预算，除非调大 `CURATOR_MAX_TOKENS` 否则不要用）。可用 `CURATOR_MODEL_URL` / `CURATOR_MODEL` / `CURATOR_API_KEY` / `CURATOR_MAX_TOKENS` 覆盖。它读取目标会话的候选与证据、按逐对包含度与稀有词加权预筛其他会话的话题、让模型判定关联，且只允许引用输入集内的真实轮次 ID；模型调用失败即非零退出，交回队列重试，绝不以空提案冒充成功。环境音轮次不进入提议依据。用法：`context-worker --stages curate --curator-command 'python3 scripts/curator.py'`。
+- `scripts/curator.py`：读取 Go 构建的封闭输入，保留管理员配置的模型端点与失败重试。共享 Go bigram containment/稀有词评分提供词法 top60；配置真实 embedding 时保留词法前40，再融合最多20个补充候选。hash/off 不作为真实语义服务。输入只含已发布 current notes，任一证据失效、缺失或 ambient 时排除整条摘要；目标证据最多200行、其它证据最多120行，每条最多100个turn和1000 rune，整份最多2 MiB。允许引用集合只含实际发送的证据。脚本不再读取数据库或按相同标题联结。提议的两端必须来自输入、至少一端属于目标、证据覆盖两端；有向关系仅允许已知且不重叠的时间范围，未知时间不能由数组位置猜测。非法引用、NaN confidence 等使命令失败，不剪引用或钳制数字后保存。
 - `scripts/run-curator.sh`：按 `CONTEXT_DB` 配置项目本地 MCP、以无头模式运行策展提示词（agent 会话式策展），并把提议写到 `CONTEXT_PROPOSALS`。
 
 ## 后续（尚未实现）

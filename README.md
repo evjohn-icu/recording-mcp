@@ -29,9 +29,11 @@ flowchart TD
 ## 已实现 / 实验 / 计划
 
 - ✅ 已实现：转写摄入与修订取代（stale 追踪）、extract/publish 候选记忆链路、话题关联提议与人工复核、说话人绑定与修订级身份投影、环境音分离、混合检索（字面 + 语义 + 已确认链接分支 + 融合打分与逐条来源 `retrieval_sources`）、上下文投影 v0（`get_current_context`）、确定性离线评估、任务队列 worker、跨设备采集链路（Android 分块录音 → Cloudflare ingest-v1 → `context-sync` 拉取入库）。
+- 跨会话归纳（实验）：在上下文简报页把显式范围注册为归纳来源，手动生成或经当次同意开启自动维护；结果只读地展示为 `proposed` 摘要，见下文「跨会话归纳」。
+- 共享候选评分：策展输入复用 Go 端词法评分，配置真实 embedding 时补召回语义候选（hash/off 时仅词法）；过滤 stale、ambient、未发布候选与无效证据。世界线在固定预算内补充跨话题候选，同一 entry 可同时呈现多条可独立复核的语义建议。 [话题关联](docs/associations.md) · [Topic 世界线](docs/worldline.md)
 - ✅ 转写配套工具：lite 兜底转写流水线、ASR 修复提案与服务健康判别（`scripts/`，见下文「转写工具链」）。
 - ✅ 本地智能：`scripts/local-gpu-up.sh` 一条命令完成 GPU 预检、模型探针、启动/健康检查/可重复启停与降级诊断；长录音按窗口断点续跑（已提交窗口不重复计费）；搜索结果展示证据充分性（充分/不足/无法判定）与可点击证据引用。
-- 🧪 实验：`build_context` 的上下文包与投影 v0 规则集。检索默认 `v1` + 离线 `hash` 嵌入器，`v2` 可显式选择。`v3` 证据准入仍关闭，真实校准未通过时延门禁，尚无选定策略。 [检索配置](docs/retrieval-quality-v2.md#使用) · [检索 v3 报告](docs/engineering/retrieval-v3-report.md)
+- 🧪 实验：`build_context` 的上下文包与投影 v0 规则集。检索默认 `v1` + 离线 `hash` 嵌入器，`v2` 可显式选择。显式 `fusion=rrf` 仅作用于 v2、非空 query 且无 `now`/`topic_ids` 的请求，只融合 lexical/semantic 直接排名；省略或 `raw` 保持默认融合。本轮真实来源小样本中 Qwen+RRF 有收益，hash+RRF 则退化；合成诊断未达既有质量门槛，因此默认仍 raw，v1+hash 未切换。Web 搜索没有 fusion 开关，结果与限制见 [验证记录](docs/memory-highlights-context-brief-validation.md)。`v3` 证据准入仍关闭，真实校准未通过时延门禁，尚无选定策略。 [检索配置](docs/retrieval-quality-v2.md#使用) · [检索 v3 报告](docs/engineering/retrieval-v3-report.md)
 - 🚧 计划：FTS5 字面索引与字面分支的 n-gram 覆盖率打分、真值引擎（`conflicting` 状态）、模型辅助的投影增强、`project` 记忆类型。
 
 Context Engine v0.4 发布记录将 `v1` + `hash` 候选标为合并就绪，生产发布仍受阻。真实音频质量评分等待人工金标和裁决。 [发布证据](docs/engineering/context-engine-v04-release-report.md#7-后续跟进第二轮2026-11-13)
@@ -127,6 +129,8 @@ scripts/local-start.sh home
 
 录音详情页可标记重点并添加备注；导航“上下文简报”可按人物、主题、会话或显式项目来源生成确定性简报。来源修订会使重点需要重新关联，关注标签不代表事实确认。操作、应用契约及 v19 升级见 [记忆重点与上下文简报](docs/memory-highlights-context-brief.md)。
 
+跨会话归纳（实验）在同一简报页使用：把显式范围注册为归纳来源后可“生成归纳”入队，或在当次勾选同意后开启自动维护。每条摘要均为 `proposed` 并只引用注册范围内的封闭条目，必须覆盖至少两个不同会话。影响该范围的来源变化会隐藏旧正文；只有自动维护已开启且 worker 可用时才自动重算，否则需手动生成。遗忘按精确来源清除正文与任务。worker 的归纳配置独立于候选抽取：`CONSOLIDATE_PROVIDER/ENDPOINT/MODEL/KEY_ENV/TIMEOUT`（对应 `--consolidate-generator off|synthetic|openai` 等 flags，默认 off）。MCP 提供 `list_consolidations` 只读工具。规则、API 与同意门控见 [记忆重点与上下文简报](docs/memory-highlights-context-brief.md#跨会话归纳)，真实试用与浏览器验证见 [验证记录](docs/memory-highlights-context-brief-validation.md)。
+
 ## 本机 GPU 一键启动（WSL2 + 本地 ASR）
 
 Windows 11 + WSL2 的受支持路径是宿主原生 web/worker + `.venv-asr`。先构建、拉取钉住模型，再预检：
@@ -153,7 +157,7 @@ scripts/local-gpu-up.sh --profile home --with-embedding
 
 ## MCP 客户端与 Web 运行限制
 
-默认启动时，MCP `tools/list` 可见 30 个工具（22 个记忆工具和 8 个事件原型工具）。下面的请求读取当前上下文中的承诺条目。
+默认启动时，MCP `tools/list` 可见 31 个工具（23 个记忆工具和 8 个事件原型工具）。下面的请求读取当前上下文中的承诺条目。
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -232,10 +236,10 @@ Android 端构建与真机说明见 [docs/android.md](docs/android.md)；云端�
 | 家族 | 工具 | 用途 |
 | --- | --- | --- |
 | 记忆写入（5） | `ingest_transcript`、`apply_annotations`、`review_memory_link`、`propose_speaker_binding`、`review_speaker_binding` | 摄入转写、应用注释修订、复核关联与说话人绑定 |
-| 检索与读取（17） | `search_memory`、`query_context`、`get_conversation_context`、`get_context_item`、`list_conversations`、`list_topics`、`get_evidence_context`、`get_processing_status`、`get_annotation_history`、`build_context`、`get_current_context`、`list_memory_links`、`get_speaker_projection`、`list_speaker_bindings`、`list_highlights`、`build_context_brief`、`get_decision_trail` | 字面/混合检索、上下文包、当前上下文投影、历史、状态与决策轨迹 |
+| 检索与读取（18） | `search_memory`、`query_context`、`get_conversation_context`、`get_context_item`、`list_conversations`、`list_topics`、`get_evidence_context`、`get_processing_status`、`get_annotation_history`、`build_context`、`get_current_context`、`list_memory_links`、`get_speaker_projection`、`list_speaker_bindings`、`list_highlights`、`build_context_brief`、`get_decision_trail`、`list_consolidations` | 字面/混合检索、上下文包、当前上下文投影、历史、状态、决策轨迹与跨会话归纳只读列表 |
 | 事件原型（8） | `search_events`、`get_timeline`、`get_commitments`、`get_conversation_events`、`get_person_context`、`get_current_state`、`ingest_events`、`record_feedback` | 由同一 MCP 服务注册。Profile 模式使用独立的 `plane/events.db` |
 
-记忆家族共 22 个工具（17 只读 + 5 写入）；事件原型工具由同一二进制提供。`get_decision_trail` 只读，返回 `schema_version: "decision-trail-v1"`：确认只来自人工 review，`confidence` 不代表真实性，`valid_from` 未知时不推断，来源失效或已遗忘的内容不返回。精确字段以 [docs/contract.md](docs/contract.md) 与 [docs/context-layer-runtime.md](docs/context-layer-runtime.md) 为准。
+记忆家族共 23 个工具（18 只读 + 5 写入）；事件原型工具由同一二进制提供。`get_decision_trail` 只读，返回 `schema_version: "decision-trail-v1"`：确认只来自人工 review，`confidence` 不代表真实性，`valid_from` 未知时不推断，来源失效或已遗忘的内容不返回。`list_consolidations` 只读：省略 `registration_id` 返回无正文注册列表，指定 ID 返回现场复核后的单条 View，来源变化时不返回旧正文。精确字段以 [docs/contract.md](docs/contract.md) 与 [docs/context-layer-runtime.md](docs/context-layer-runtime.md) 为准。
 
 ## 安全与信任语义
 

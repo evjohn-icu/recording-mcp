@@ -45,7 +45,7 @@ def thread_entry(claim, macro_id='macro:work', lane_id='topic:atlas:facts', rela
         'conversation_ids': list(dict.fromkeys(item['conversation_id'] for item in evidence)),
     }
     if claim['id'] == 'claim:budget':
-        result['semantic_suggestion'] = {
+        result['semantic_suggestions'] = [{
             'status': 'review_required', 'relation': 'review_required', 'model': 'synthetic/mock-engine',
             'weights_version': 'synthetic/mock-weights', 'source_claim_ids': ['claim:role', 'claim:budget'],
             'source_evidence': [{'turn_id': 'turn:role', 'revision': 'r2'}, {'turn_id': 'turn:budget', 'revision': 'r4'}],
@@ -55,16 +55,22 @@ def thread_entry(claim, macro_id='macro:work', lane_id='topic:atlas:facts', rela
             'later_evidence': [{'turn_id': 'turn:budget', 'revision': 'r4', 'conversation_id': 'conv:budget', 'recording_id': 'recording:budget', 'text': 'Atlas 今年的项目预算大概是二十万元。', 'offset_ms': 12000}],
             'reason': 'synthetic browser fixture only', 'requires_review': not REVIEW_STATE['accepted'],
             'review_status': 'accepted' if REVIEW_STATE['accepted'] else 'review_required', 'suggestion_id': 'suggestion:atlas-budget',
-        }
+        }]
         if REVIEW_STATE['source_changed']:
-            result['semantic_suggestion']['later_summary'] = 'Atlas 项目预算更新为 23 万元'
+            result['semantic_suggestions'][0]['later_summary'] = 'Atlas 项目预算更新为 23 万元'
+        result['semantic_suggestions'].append({**result['semantic_suggestions'][0],
+            'suggestion_id': 'suggestion:atlas-budget-cross', 'relation': 'insufficient_evidence',
+            'requires_review': True, 'review_status': 'review_required',
+            'source_claim_ids': ['claim:external', 'claim:budget'],
+            'earlier_summary': '异名项目的早期讨论'})
     elif claim['id'] == 'claim:role':
-        result['semantic_suggestion'] = {
+        result['semantic_suggestions'] = [{
             'status': 'review_required', 'relation': 'insufficient_evidence', 'model': 'synthetic/mock-engine',
             'source_claim_ids': ['claim:budget', 'claim:role'], 'source_evidence': [],
             'earlier_summary': 'Atlas 项目预算为 20 万元', 'later_summary': 'Mina 负责设计审查',
             'earlier_evidence': [], 'later_evidence': [], 'requires_review': True,
-        }
+            'suggestion_id': 'suggestion:atlas-role',
+        }]
     return result
 
 THREADS = [
@@ -244,6 +250,8 @@ async def main():
             assert await page.locator('.wl-thread-marker').count() >= 2
             await page.locator('.wl-thread-entries li').first.wait_for()
             assert await page.locator('.wl-thread-entries li').count() == 3
+            assert await page.locator('.wl-thread-entries li').filter(has=page.locator('button > strong', has_text='Atlas 项目预算为 20 万元')).locator('.wl-semantic-suggestion').count() == 2
+            result['checks'].append({'name': 'multiple-pair-suggestions-on-one-entry', 'status': 'PASS'})
             suggestion = page.locator('.wl-semantic-suggestion').first
             await suggestion.get_by_text('语义建议 · 待核对').wait_for()
             assert await suggestion.get_by_text('synthetic/mock-engine').count() == 1
@@ -271,6 +279,8 @@ async def main():
             await retry_review.wait_for()
             await retry_review.click()
             await page.locator('.wl-semantic-suggestion').first.get_by_role('button', name='重新打开核对').wait_for()
+            assert await page.locator('.wl-semantic-suggestion').nth(1).get_by_role('button', name='接受关系建议').count() == 1
+            assert semantic_review_posts[-1]['suggestion_id'] == 'suggestion:atlas-budget'
             assert len(semantic_review_posts) == 2
             assert semantic_review_posts[0]['request_id'] == semantic_review_posts[1]['request_id']
             result['checks'].append({'name': 'semantic-review-409-preserves-choice-and-compares-updated-sources', 'status': 'PASS'})

@@ -18,13 +18,13 @@ func TestFilterThreadBuildsCountsOnlyCurrentFilteredReviews(t *testing.T) {
 	builds := []threadBuild{{
 		thread: WorldlineThread{ID: "thread", Title: "Topic"},
 		entries: []WorldlineThreadEntry{
-			{ID: "review", Status: "unconfirmed", SemanticSuggestion: &WorldlineSemanticSuggestion{Status: "review_required", RequiresReview:true}},
-			{ID: "uncertain", Status: "unconfirmed", SemanticSuggestion: &WorldlineSemanticSuggestion{Status: "insufficient_evidence"}},
+			{ID: "review", Status: "unconfirmed", SemanticSuggestions: []*WorldlineSemanticSuggestion{{Status: "review_required", RequiresReview: true}, {Status: "review_required", RequiresReview: true}}},
+			{ID: "uncertain", Status: "unconfirmed", SemanticSuggestions: []*WorldlineSemanticSuggestion{{Status: "insufficient_evidence"}}},
 			{ID: "routine", Status: "reviewed"},
 		},
 	}}
 	filtered := filterThreadBuilds(builds, WorldlineQuery{Status: "unconfirmed"})
-	if len(filtered) != 1 || filtered[0].thread.SemanticReviewCount != 1 || filtered[0].thread.EntryCount != 2 {
+	if len(filtered) != 1 || filtered[0].thread.SemanticReviewCount != 2 || filtered[0].thread.EntryCount != 2 {
 		t.Fatalf("review count did not follow filtered current suggestions: %+v", filtered)
 	}
 }

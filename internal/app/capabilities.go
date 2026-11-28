@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,6 +31,14 @@ type GeneratorCapability struct {
 	Enabled bool `json:"enabled"`
 }
 
+// ConsolidationsCapability reports whether cross-session consolidation can run
+// right now. It needs both a configured consolidation generator and a live
+// worker executing the consolidate stage.
+type ConsolidationsCapability struct {
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+}
+
 // RetrievalCapability reports which retrieval versions can be selected. The
 // default never changes: v2 requires an explicit retrieval_version=v2.
 type RetrievalCapability struct {
@@ -54,12 +63,13 @@ type Limits struct {
 // Capabilities is the single startup answer the UI uses to explain what this
 // installation can do instead of letting a user queue work nothing can run.
 type Capabilities struct {
-	Version   string              `json:"version"`
-	ASR       ASRCapability       `json:"asr"`
-	Generator GeneratorCapability `json:"generator"`
-	Retrieval RetrievalCapability `json:"retrieval"`
-	Worker    WorkerCapability    `json:"worker"`
-	Limits    Limits              `json:"limits"`
+	Version        string                   `json:"version"`
+	ASR            ASRCapability            `json:"asr"`
+	Generator      GeneratorCapability      `json:"generator"`
+	Retrieval      RetrievalCapability      `json:"retrieval"`
+	Worker         WorkerCapability         `json:"worker"`
+	Consolidations ConsolidationsCapability `json:"consolidations"`
+	Limits         Limits                   `json:"limits"`
 }
 
 // MaxUploadBytes is the hard multipart upload bound shared by the importer and
@@ -100,6 +110,11 @@ func (s *Service) Capabilities(ctx context.Context) (Capabilities, error) {
 		if w.ASRAvailable {
 			out.ASR.WorkerAvailable = true
 		}
+		// A worker only maintains consolidations when it both runs the
+		// consolidate stage and carries a non-off consolidation generator.
+		if w.ConsolidateAvailable && w.ConsolidateEnabled && slices.Contains(w.Stages, "consolidate") {
+			out.Consolidations.Available = true
+		}
 		if freshest == nil || w.LastSeenAt.After(freshest.LastSeenAt) {
 			freshest = &workers[i]
 		}
@@ -129,6 +144,9 @@ func (s *Service) Capabilities(ctx context.Context) (Capabilities, error) {
 		out.ASR.Reason = "model_probe_failed"
 	case !out.ASR.WorkerAvailable:
 		out.ASR.Reason = "worker_asr_mismatch"
+	}
+	if !out.Consolidations.Available {
+		out.Consolidations.Reason = "no_consolidate_worker"
 	}
 	return out, nil
 }

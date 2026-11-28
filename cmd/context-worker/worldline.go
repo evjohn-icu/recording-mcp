@@ -12,6 +12,7 @@ import (
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/plane"
 	"recordingmcp/internal/process"
+	"recordingmcp/internal/semantic"
 	"recordingmcp/internal/worker"
 )
 
@@ -22,6 +23,7 @@ type WorldlineJobExecutor struct {
 	Scope      string
 	EventsPath string
 	Engine     decision.Engine
+	Semantic   semantic.SemanticRetriever
 }
 
 type worldlineStageRouter struct {
@@ -64,7 +66,7 @@ func (e *WorldlineJobExecutor) Execute(ctx context.Context, job process.Job) (st
 		return "", err
 	}
 	defer events.Close()
-	svc := &app.WorldlineService{Time: &app.TimeService{Store: e.Store, Events: events}, DecisionEngine: e.Engine}
+	svc := &app.WorldlineService{Time: &app.TimeService{Store: e.Store, Events: events}, DecisionEngine: e.Engine, Semantic: e.Semantic}
 	result, err := svc.RunAnalysisJob(ctx, e.Scope, payload.RequestID)
 	if err != nil {
 		return "", err

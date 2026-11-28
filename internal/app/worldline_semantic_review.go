@@ -102,13 +102,18 @@ func (s *WorldlineService) ReviewSemanticRelation(ctx context.Context, scope str
 		return version, errors.New("worldline version conflict: semantic suggestion source is no longer current")
 	}
 	var latest *plane.Event
+	pairID, _ := suggestion.StructuredData["candidate_pair_id"].(string)
+	if pairID == "" {
+		return version, errors.New("semantic suggestion pair identity missing")
+	}
 	for i := range events {
 		event := &events[i]
 		if event.Type != "worldline.semantic" || event.SourceStatus != "current" || !feedbackSourcesCurrent(*event, currentNotes) || !semanticSourceSubjectsCurrent(*event, currentSubjects) {
 			continue
 		}
 		candidateEntryID, _ := event.StructuredData["entry_id"].(string)
-		if candidateEntryID != entryID {
+		candidatePairID, _ := event.StructuredData["candidate_pair_id"].(string)
+		if candidateEntryID != entryID || candidatePairID != pairID {
 			continue
 		}
 		if latest == nil || eventRecordedAfter(*event, *latest) {

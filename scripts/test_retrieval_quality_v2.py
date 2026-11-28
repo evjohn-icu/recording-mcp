@@ -312,7 +312,8 @@ class FrozenQualityV2Tests(unittest.TestCase):
         config_hash = "d" * 64
         binary_hash = "b" * 64
         lock = {"fixture_sha256": hashes, "configuration_sha256": config_hash,
-                "binary_sha256": binary_hash, "selected": {"version": "v2", "backend": "hash", "rerank": False},
+                "binary_sha256": binary_hash,
+                "selected": {"version": "v2", "backend": "hash", "rerank": False, "fusion": "raw"},
                 "calibration_gate": {"passed": True}}
         runner.validate_selection_lock(lock, hashes, config_hash, binary_hash)
         for field, wrong in (("fixture_sha256", {"corpus.json": "x" * 64, "retrieval.json": "r" * 64}),
@@ -321,6 +322,10 @@ class FrozenQualityV2Tests(unittest.TestCase):
             changed[field] = wrong
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "selection lock"):
                 runner.validate_selection_lock(changed, hashes, config_hash, binary_hash)
+        changed = dict(lock)
+        changed["selected"] = {**lock["selected"], "fusion": "weighted"}
+        with self.assertRaisesRegex(ValueError, "selection lock"):
+            runner.validate_selection_lock(changed, hashes, config_hash, binary_hash)
 
     def test_holdout_lock_consumes_once_without_real_holdout_io(self):
         import tempfile
@@ -335,16 +340,16 @@ class FrozenQualityV2Tests(unittest.TestCase):
             hashes = {"corpus.json": runner.digest(corpus), "retrieval.json": runner.digest(retrieval)}
             args = Namespace(binary=str(binary), corpus=str(corpus), retrieval=str(retrieval),
                              classic="unused-classic", out=str(root / "out"), phase="holdout",
-                             selection_lock=str(root / "selection-lock.json"), max_items=10, max_bytes=65536,
-                             timeout=2, embed_endpoint="", embed_model="", embed_key_env="", embed_dims=0,
+                             selection_lock=str(root / "selection-lock.json"), fusion=None,
+                             max_items=10, max_bytes=65536, timeout=2, embed_endpoint="", embed_model="", embed_key_env="", embed_dims=0,
                              rerank_url="", rerank_model="", assessor_url="", assessor_model="",
                              fixture_cross_split_leaks=0)
             config = {"embedding_endpoint": "", "embedding_model": "", "embedding_dims": 0,
                       "embedding_key_env": "", "rerank_endpoint": "", "rerank_model": "",
-                      "assessor_endpoint": "", "assessor_model": ""}
+                      "assessor_endpoint": "", "assessor_model": "", "fusion": "raw"}
             lock = {"fixture_sha256": hashes, "configuration_sha256": runner.config_signature(config),
                     "binary_sha256": runner.digest(binary),
-                    "selected": {"version": "v2", "backend": "hash", "rerank": False},
+                    "selected": {"version": "v2", "backend": "hash", "rerank": False, "fusion": "raw"},
                     "calibration_gate": {"passed": True}}
             Path(args.selection_lock).write_text(json.dumps(lock))
 
@@ -413,6 +418,191 @@ class FrozenQualityV2Tests(unittest.TestCase):
                  mock.patch.object(runner, "_run", side_effect=fake_run):
                 self.assertEqual(runner.run(args), 0)
             self.assertFalse(stale_lock.exists())
+
+
+class FusionContractTests(unittest.TestCase):
+    """v2 fusion contracts: lock restore, explicit conflicts, per-run provenance."""
+
+    def holdout_env(self, locked_fusion, requested_fusion=None):
+        """A holdout workspace whose lock pins ``locked_fusion``; None omits it (legacy lock)."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        corpus = root / "corpus.json"
+        retrieval = root / "retrieval.json"
+        binary = root / "binary"
+        corpus.write_text("synthetic corpus pin")
+        retrieval.write_text("synthetic retrieval pin")
+        binary.write_text("synthetic executable pin")
+        hashes = {"corpus.json": runner.digest(corpus), "retrieval.json": runner.digest(retrieval)}
+        config = {"embedding_endpoint": "", "embedding_model": "", "embedding_dims": 0,
+                  "embedding_key_env": "", "rerank_endpoint": "", "rerank_model": "",
+                  "assessor_endpoint": "", "assessor_model": ""}
+        selected = {"version": "v2", "backend": "hash", "rerank": False}
+        if locked_fusion is not None:
+            config["fusion"] = locked_fusion
+            selected["fusion"] = locked_fusion
+        lock = {"fixture_sha256": hashes, "configuration_sha256": runner.config_signature(config),
+                "binary_sha256": runner.digest(binary), "selected": selected,
+                "calibration_gate": {"passed": True}}
+        lock_path = root / "selection-lock.json"
+        lock_path.write_text(json.dumps(lock))
+        args = Namespace(binary=str(binary), corpus=str(corpus), retrieval=str(retrieval),
+                         classic="unused-classic", out=str(root / "out"), phase="holdout",
+                         selection_lock=str(lock_path), fusion=requested_fusion,
+                         max_items=10, max_bytes=65536, timeout=2, embed_endpoint="", embed_model="",
+                         embed_key_env="", embed_dims=0, rerank_url="", rerank_model="",
+                         assessor_url="", assessor_model="", fixture_cross_split_leaks=0)
+        return root, hashes, args
+
+    @staticmethod
+    def fake_split(_source, _split, out_dir):
+        path = Path(out_dir) / "dummy-test.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"questions": []}')
+        return path
+
+    def test_holdout_rejects_legacy_lock_without_fusion_without_consuming_it(self):
+        _root, hashes, args = self.holdout_env(locked_fusion=None)
+        with mock.patch.object(runner, "verify_frozen_hashes", return_value=hashes), \
+             mock.patch.object(runner, "validate_fixture", return_value={"fixture_cross_split_leaks": 0}), \
+             mock.patch.object(runner, "_split_file", side_effect=self.fake_split) as split_mock, \
+             mock.patch.object(runner, "_run") as run_mock:
+            with self.assertRaisesRegex(ValueError, "selection lock is missing v2 fusion"):
+                runner.run(args)
+            split_mock.assert_not_called()
+            run_mock.assert_not_called()
+        self.assertFalse(json.loads(Path(args.selection_lock).read_text()).get("holdout_started"))
+
+    def test_holdout_restores_fusion_from_lock_when_fusion_is_omitted(self):
+        _root, hashes, args = self.holdout_env(locked_fusion="rrf")
+        runs = []
+
+        def fake_run(_binary, run_args, _split, version, _provider, _rerank, _split_name, _out):
+            runs.append((version, getattr(run_args, "fusion", None)))
+            return {"status": "FAIL"}
+
+        with mock.patch.object(runner, "verify_frozen_hashes", return_value=hashes), \
+             mock.patch.object(runner, "validate_fixture", return_value={"fixture_cross_split_leaks": 0}), \
+             mock.patch.object(runner, "_split_file", side_effect=self.fake_split), \
+             mock.patch.object(runner, "_run", side_effect=fake_run):
+            self.assertEqual(runner.run(args), 1)
+        self.assertEqual(runs, [("v1", "rrf"), ("v2", "rrf")],
+                         "the holdout must restore the locked fusion; the v1 command line never carries it")
+        manifest = json.loads((Path(args.out) / "manifest.json").read_text())
+        self.assertEqual(manifest["configuration"]["fusion"], "rrf")
+        self.assertEqual(manifest["configuration_sha256"], runner.config_signature({
+            "embedding_endpoint": "", "embedding_model": "", "embedding_dims": 0,
+            "embedding_key_env": "", "rerank_endpoint": "", "rerank_model": "",
+            "assessor_endpoint": "", "assessor_model": "", "fusion": "rrf"}))
+        self.assertEqual(manifest["runs"]["v1_test"]["fusion"], "raw")
+        self.assertEqual(manifest["runs"]["v2_test"]["fusion"], "rrf")
+
+    def test_holdout_accepts_explicit_fusion_matching_the_lock(self):
+        _root, hashes, args = self.holdout_env(locked_fusion="rrf", requested_fusion="rrf")
+        with mock.patch.object(runner, "verify_frozen_hashes", return_value=hashes), \
+             mock.patch.object(runner, "validate_fixture", return_value={"fixture_cross_split_leaks": 0}), \
+             mock.patch.object(runner, "_split_file", side_effect=self.fake_split), \
+             mock.patch.object(runner, "_run", return_value={"status": "FAIL"}) as run_mock:
+            self.assertEqual(runner.run(args), 1)
+        self.assertEqual(run_mock.call_count, 2)
+
+    def test_holdout_explicit_fusion_conflict_consumes_no_lock_and_no_test(self):
+        for requested, locked in (("raw", "rrf"), ("rrf", "raw")):
+            with self.subTest(requested=requested, locked=locked):
+                _root, hashes, args = self.holdout_env(locked_fusion=locked, requested_fusion=requested)
+                with mock.patch.object(runner, "verify_frozen_hashes", return_value=hashes), \
+                     mock.patch.object(runner, "validate_fixture", return_value={"fixture_cross_split_leaks": 0}), \
+                     mock.patch.object(runner, "_split_file", side_effect=self.fake_split) as split_mock, \
+                     mock.patch.object(runner, "_run") as run_mock:
+                    with self.assertRaisesRegex(ValueError, "explicit fusion conflicts with the selection lock"):
+                        runner.run(args)
+                    split_mock.assert_not_called()
+                    run_mock.assert_not_called()
+                self.assertFalse(json.loads(Path(args.selection_lock).read_text()).get("holdout_started"))
+
+    def test_v1_baseline_never_receives_the_fusion_flag(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        split = Path(temp.name) / "retrieval-test.json"
+        split.write_text('{"questions": []}')
+        args = Namespace(binary="fake", corpus="corpus.json", timeout=2, embed_endpoint="",
+                         embed_model="", embed_key_env="", embed_dims=0, embed_input_type=False,
+                         rerank_url="", rerank_model="", assessor_url="", assessor_model="",
+                         admission_batch_questions=0, fixture_cross_split_leaks=0)
+        commands = []
+
+        def fake_subprocess(cmd, **_kwargs):
+            commands.append(list(cmd))
+            return mock.Mock(returncode=1, stdout="", stderr="boom")
+
+        with mock.patch.object(runner.subprocess, "run", side_effect=fake_subprocess):
+            v1 = runner._run("fake", args, split, "v1", "hash", False, "test", Path(temp.name) / "v1.json")
+            args.fusion = "rrf"
+            v2 = runner._run("fake", args, split, "v2", "hash", False, "test", Path(temp.name) / "v2.json")
+            del args.fusion
+            default = runner._run("fake", args, split, "v2", "hash", False, "test", Path(temp.name) / "v2-raw.json")
+        self.assertEqual(v1["status"], "FAIL")
+        self.assertNotIn("--fusion", commands[0], "the v1 baseline must always run raw")
+        self.assertEqual(commands[1][commands[1].index("--fusion") + 1], "rrf")
+        self.assertEqual(default["command"][default["command"].index("--fusion") + 1], "raw")
+
+    def test_calibrate_records_fusion_per_run_and_changes_the_configuration_hash(self):
+        config_hashes = {}
+        for fusion in ("raw", "rrf"):
+            temp = tempfile.TemporaryDirectory()
+            self.addCleanup(temp.cleanup)
+            root = Path(temp.name)
+            corpus = root / "corpus.json"
+            retrieval = root / "retrieval.json"
+            binary = root / "binary"
+            corpus.write_text("synthetic corpus pin")
+            retrieval.write_text("synthetic retrieval pin")
+            binary.write_text("synthetic executable pin")
+            hashes = {"corpus.json": runner.digest(corpus), "retrieval.json": runner.digest(retrieval)}
+            out = root / "out"
+            out.mkdir()
+            (out / "selection-lock.json").write_text('{"stale":true}')
+            args = Namespace(binary=str(binary), corpus=str(corpus), retrieval=str(retrieval),
+                             classic="unused-classic", out=str(out), phase="calibrate", selection_lock="",
+                             fusion=fusion, max_items=10, max_bytes=65536, timeout=2,
+                             embed_endpoint="", embed_model="", embed_key_env="", embed_dims=0,
+                             rerank_url="", rerank_model="", assessor_url="", assessor_model="",
+                             fixture_cross_split_leaks=0)
+
+            def fake_split(_source, split, out_dir):
+                path = Path(out_dir) / f"{split}.json"
+                path.write_text('{"questions": []}')
+                return path
+
+            def fake_run(_binary, _args, _split, version, provider, _rerank, _split_name, _out):
+                mode = "lexical" if provider == "lexical" else "hybrid"
+                return {"status": "PASS", "metrics": {"recall_at_5": .1 if version == "v1" else .2,
+                        "mrr_at_10": .1, "false_positive_rate": 0, "false_positive_queries": 0,
+                        "no_evidence_denominator": 1, "answerable_denominator": 1,
+                        "recall_denominator": 1, "mrr_denominator": 1, "p95_denominator": 1,
+                        "p95_ms": 1, "stale_leaks": 0, "ambient_leaks": 0, "scope_leaks": 0,
+                        "invalid_refs": 0, "fixture_cross_split_leaks": 0, "assessor_configured": False,
+                        "false_sufficient_rate": None, "false_sufficient_denominator": 0,
+                        "failure_counts": {"embedding": 0, "rerank": 0, "assessment": 0},
+                        "mode": mode}}
+
+            with mock.patch.object(runner, "verify_frozen_hashes", return_value=hashes), \
+                 mock.patch.object(runner, "validate_fixture", return_value={"fixture_cross_split_leaks": 0}), \
+                 mock.patch.object(runner, "_split_file", side_effect=fake_split), \
+                 mock.patch.object(runner, "_run", side_effect=fake_run):
+                self.assertEqual(runner.run(args), 0)
+            manifest = json.loads((out / "manifest.json").read_text())
+            self.assertEqual(manifest["configuration"]["fusion"], fusion)
+            selected = manifest.get("selected_calibration_candidate")
+            if selected is not None:
+                self.assertEqual(selected["fusion"], fusion)
+            for key, entry in manifest["runs"].items():
+                with self.subTest(fusion=fusion, key=key):
+                    self.assertEqual(entry["fusion"], fusion if "/v2-" in key else "raw")
+            config_hashes[fusion] = manifest["configuration_sha256"]
+        self.assertNotEqual(config_hashes["raw"], config_hashes["rrf"],
+                            "the configuration hash must separate fusion experiments")
 
 
 if __name__ == "__main__":
@@ -556,6 +746,10 @@ class RetrievalQualityV3ProtocolTests(unittest.TestCase):
         self.assertEqual(policy["provider_id"], "openai-compat")
         self.assertEqual(policy["model_revision"], "rev-7")
         self.assertEqual(policy["fixture_sha256"], "f" * 64)
+
+    def test_v3_rejects_rrf_fusion_before_any_fixture_io(self):
+        with self.assertRaisesRegex(ValueError, "rrf requires retrieval_version v2"):
+            runner.run_v3(Namespace(fusion="rrf"))
 
 
 class RetrievalQualityV3BehaviourTests(unittest.TestCase):
@@ -714,6 +908,18 @@ class RetrievalQualityV3BehaviourTests(unittest.TestCase):
         self.assertIn("embedding_input_type", lock["configuration"])
         self.assertFalse(lock["holdout_started"])
         self.assertIs(lock["final_rerun_uncached"], True)
+
+    def test_v3_keeps_original_configuration_and_lock_for_raw_fusion(self):
+        self.assertNotIn("fusion", runner.v3_configuration(self.args()))
+        self.assertEqual(runner.v3_configuration(self.args(fusion="raw")),
+                         runner.v3_configuration(self.args()))
+        with mock.patch.object(runner, "_run", side_effect=lambda *call, **_kw:
+                               self.passing_run(recall=0.5 if call[3] == "v1" else 0.9)):
+            self.assertEqual(runner.run(self.args(fusion="raw", backends="openai",
+                                                  flush_embed_cache_url="http://127.0.0.1:9/admin/flush")), 0)
+        lock = json.loads((self.out / "selection-lock.json").read_text())
+        self.assertNotIn("fusion", lock["configuration"])
+        self.assertNotIn("fusion", lock["selected"])
 
     def test_v3_final_uncached_failure_writes_no_lock(self):
         def fake_run(_binary, _args, _split, version, provider, _rerank, _split_name, out, extra=None, corpus=None, warmup=False):

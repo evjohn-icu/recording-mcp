@@ -338,6 +338,7 @@ def validate_selection_lock(lock: dict, fixture_hashes: dict, configuration_hash
             lock.get("configuration_sha256") != configuration_hash or lock.get("binary_sha256") != binary_hash or
             lock.get("holdout_started") or not isinstance(selected, dict) or selected.get("version") != "v2" or
             selected.get("backend") not in ("lexical", "hash", "openai") or
+            selected.get("fusion") not in ("raw", "rrf") or
             not lock.get("calibration_gate", {}).get("passed")):
         raise ValueError("selection lock does not pin this fixture, configuration, binary and eligible candidate")
     if not isinstance(selected.get("rerank"), bool):
@@ -849,6 +850,9 @@ def _run(binary: str, args: argparse.Namespace, split_path: Path, version: str,
            "--retrieval", str(split_path), "--projection", "", "--max-items", "10", "--max-bytes", "65536",
            "--retrieval-version", version, "--embed-provider", "off" if provider == "lexical" else provider,
            "--out", str(out), "--timeout", f"{args.timeout}s"]
+    if version == "v2":
+        fusion = getattr(args, "fusion", None) or "raw"
+        cmd += ["--fusion", fusion]
     if getattr(args, "admission_batch_questions", 0):
         cmd += ["--admission-batch-questions", str(args.admission_batch_questions)]
     if extra:
@@ -986,6 +990,8 @@ def _warmup_run(args: argparse.Namespace, retrieval_path: Path, out: Path, versi
 
 
 def run_v3(args: argparse.Namespace) -> int:
+    if getattr(args, "fusion", None) == "rrf":
+        raise ValueError("rrf requires retrieval_version v2")
     root = Path(args.fixture_dir)
     corpus_path = root / "corpus.json"
     retrieval_path = root / "retrieval.json"
@@ -1366,6 +1372,7 @@ def profile_verdict(baseline: dict, candidate: dict) -> dict:
 
 
 def run_v2(args: argparse.Namespace) -> int:
+    requested_fusion = getattr(args, "fusion", None)
     apply_flag_defaults(args)
     fixture_root = Path(args.retrieval).parent
     hashes = verify_frozen_hashes(fixture_root)
@@ -1387,28 +1394,43 @@ def run_v2(args: argparse.Namespace) -> int:
                                    "reranker": "CONFIGURED" if args.rerank_url and args.rerank_model else "NOT_RUN",
                                    "assessor": "CONFIGURED" if args.assessor_url and args.assessor_model else "NOT_RUN"},
                "binary_sha256": binary_hash, "runs": {}, "quality_gate_passed": False, "default_changed": False}
-    configuration = {"embedding_endpoint": args.embed_endpoint, "embedding_model": args.embed_model,
-                     "embedding_dims": args.embed_dims, "embedding_key_env": args.embed_key_env,
-                     "rerank_endpoint": args.rerank_url, "rerank_model": args.rerank_model,
-                     "assessor_endpoint": args.assessor_url, "assessor_model": args.assessor_model}
-    configuration_hash = config_signature(configuration)
+
+    def make_configuration(selected_fusion: str) -> dict:
+        return {"embedding_endpoint": args.embed_endpoint, "embedding_model": args.embed_model,
+                "embedding_dims": args.embed_dims, "embedding_key_env": args.embed_key_env,
+                "rerank_endpoint": args.rerank_url, "rerank_model": args.rerank_model,
+                "assessor_endpoint": args.assessor_url, "assessor_model": args.assessor_model,
+                "fusion": selected_fusion}
+
     if args.phase == "holdout":
         if not args.selection_lock:
             raise ValueError("holdout requires a calibration selection lock")
         lock = json.loads(Path(args.selection_lock).read_text(encoding="utf-8"))
+        selected_lock = lock.get("selected") if isinstance(lock, dict) else None
+        locked_fusion = selected_lock.get("fusion") if isinstance(selected_lock, dict) else None
+        if locked_fusion not in ("raw", "rrf"):
+            raise ValueError("selection lock is missing v2 fusion; run a new calibration")
+        if requested_fusion is not None and requested_fusion != locked_fusion:
+            raise ValueError("explicit fusion conflicts with the selection lock")
+        fusion = locked_fusion
+        args.fusion = fusion
+        configuration = make_configuration(fusion)
+        configuration_hash = config_signature(configuration)
+        results["configuration"] = configuration
+        results["configuration_sha256"] = configuration_hash
         selection = validate_selection_lock(lock, hashes, configuration_hash, binary_hash)
         if selection["backend"] == "openai" and results["provider_status"]["openai_embedding"] != "CONFIGURED":
             raise ValueError("locked OpenAI candidate lacks configured credentials")
         lock["holdout_started"] = True
         lock["holdout_started_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         Path(args.selection_lock).write_text(json.dumps(lock, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        version, provider = "v2", selection["backend"]
         test_file = _split_file(Path(args.retrieval), "test", out)
         baseline_file = out / "retrieval-test-v1.json"
         baseline_file.write_text(test_file.read_text(encoding="utf-8"), encoding="utf-8")
-        binary = args.binary
-        base = _run(binary, args, baseline_file, "v1", provider, selection["rerank"], "test", out / "v1-test.json")
-        candidate = _run(binary, args, test_file, version, provider, selection["rerank"], "test", out / "v2-test.json")
+        base = _run(args.binary, args, baseline_file, "v1", selection["backend"], selection["rerank"], "test", out / "v1-test.json")
+        base["fusion"] = "raw"
+        candidate = _run(args.binary, args, test_file, "v2", selection["backend"], selection["rerank"], "test", out / "v2-test.json")
+        candidate["fusion"] = fusion
         results["runs"] = {"v1_test": base, "v2_test": candidate}
         if base["status"] == candidate["status"] == "PASS":
             gate = quality_gate(candidate["metrics"], base["metrics"])
@@ -1416,6 +1438,12 @@ def run_v2(args: argparse.Namespace) -> int:
             results["quality_gate_passed"] = gate["passed"]
         results["protocol"]["test_touched"] = True
     else:
+        fusion = requested_fusion or "raw"
+        args.fusion = fusion
+        configuration = make_configuration(fusion)
+        configuration_hash = config_signature(configuration)
+        results["configuration"] = configuration
+        results["configuration_sha256"] = configuration_hash
         stale_lock = out / "selection-lock.json"
         stale_lock.unlink(missing_ok=True)
         for split in ("train", "calibration"):
@@ -1432,40 +1460,43 @@ def run_v2(args: argparse.Namespace) -> int:
             for name, version, provider, rerank in configs:
                 key = f"{split}/{name}"
                 report_file = out / f"{split}-{name}.json"
+                run_fusion = fusion if version == "v2" else "raw"
                 if provider == "openai" and provider_status(provider, embed_config) != "CONFIGURED":
-                    results["runs"][key] = {"status": "NOT_RUN", "reason": "embedding key environment variable is unset"}
+                    results["runs"][key] = {"status": "NOT_RUN", "reason": "embedding key environment variable is unset",
+                                            "fusion": run_fusion}
                     continue
-                results["runs"][key] = _run(args.binary, args, split_file, version, provider, rerank, split, report_file)
+                result = _run(args.binary, args, split_file, version, provider, rerank, split, report_file)
+                result["fusion"] = run_fusion
+                results["runs"][key] = result
         results["protocol"]["test_touched"] = False
-        if split == "calibration":
-            candidates = []
-            for name, version, backend, rerank in configs:
-                if version != "v2":
-                    continue
-                key = f"calibration/{name}"
-                baseline_name = f"calibration/v1-{backend}" + ("-rerank" if rerank else "")
-                candidate_result = results["runs"].get(key, {})
-                baseline_result = results["runs"].get(baseline_name, {})
-                if candidate_result.get("status") != "PASS" or baseline_result.get("status") != "PASS":
-                    continue
-                candidate_result["retrieval_gate"] = retrieval_gate(candidate_result["metrics"], baseline_result["metrics"])
-                gate = quality_gate(candidate_result["metrics"], baseline_result["metrics"])
-                candidate_result["calibration_gate"] = gate
-                if gate["passed"]:
-                    candidates.append((candidate_result["metrics"]["recall_at_5"], candidate_result["metrics"]["mrr_at_10"],
-                                       {"version": "v2", "backend": backend, "rerank": rerank}, gate))
-            if candidates:
-                _, _, selected, gate = max(candidates, key=lambda item: (item[0], item[1]))
-                lock = {"fixture_sha256": hashes, "configuration_sha256": configuration_hash,
-                        "binary_sha256": binary_hash, "selected": selected,
-                        "calibration_gate": gate, "selection_basis": "calibration only; maximum recall@5 then MRR@10 among candidates passing all gates"}
-                lock_path = out / "selection-lock.json"
-                lock_path.write_text(json.dumps(lock, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                results["selection_lock"] = str(lock_path)
-                results["selected_calibration_candidate"] = selected
-            else:
-                results["selected_calibration_candidate"] = None
-                results["calibration_selection"] = "No v2 candidate passed every calibration gate; no holdout lock was created."
+        candidates = []
+        for name, version, backend, rerank in configs:
+            if version != "v2":
+                continue
+            key = f"calibration/{name}"
+            baseline_name = f"calibration/v1-{backend}" + ("-rerank" if rerank else "")
+            candidate_result = results["runs"].get(key, {})
+            baseline_result = results["runs"].get(baseline_name, {})
+            if candidate_result.get("status") != "PASS" or baseline_result.get("status") != "PASS":
+                continue
+            candidate_result["retrieval_gate"] = retrieval_gate(candidate_result["metrics"], baseline_result["metrics"])
+            gate = quality_gate(candidate_result["metrics"], baseline_result["metrics"])
+            candidate_result["calibration_gate"] = gate
+            if gate["passed"]:
+                candidates.append((candidate_result["metrics"]["recall_at_5"], candidate_result["metrics"]["mrr_at_10"],
+                                   {"version": "v2", "backend": backend, "rerank": rerank, "fusion": fusion}, gate))
+        if candidates:
+            _, _, selected, gate = max(candidates, key=lambda item: (item[0], item[1]))
+            lock = {"fixture_sha256": hashes, "configuration_sha256": configuration_hash,
+                    "binary_sha256": binary_hash, "selected": selected,
+                    "calibration_gate": gate, "selection_basis": "calibration only; maximum recall@5 then MRR@10 among candidates passing all gates"}
+            lock_path = out / "selection-lock.json"
+            lock_path.write_text(json.dumps(lock, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            results["selection_lock"] = str(lock_path)
+            results["selected_calibration_candidate"] = selected
+        else:
+            results["selected_calibration_candidate"] = None
+            results["calibration_selection"] = "No v2 candidate passed every calibration gate; no holdout lock was created."
     manifest = out / "manifest.json"
     manifest.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(manifest)
@@ -1487,6 +1518,8 @@ def main() -> int:
     parser.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=True,
                         help="run one train-head warmup before each measured run and flush the embed cache")
     parser.add_argument("--selection-lock", default="")
+    parser.add_argument("--fusion", choices=("raw", "rrf"), default=None,
+                        help="explicit v2 fusion experiment; default raw")
     parser.add_argument("--max-items", type=int, default=None)
     parser.add_argument("--max-bytes", type=int, default=None)
     parser.add_argument("--timeout", type=int, default=300)

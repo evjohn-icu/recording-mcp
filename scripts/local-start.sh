@@ -40,6 +40,16 @@ WORKER_ARGS=(--profile "$PROFILE" --profiles-root "$PROFILES_ROOT" --generator "
 if [ -n "${GENERATOR_ENDPOINT:-}" ]; then WORKER_ARGS+=(--generator-url "$GENERATOR_ENDPOINT"); fi
 if [ -n "${GENERATOR_MODEL:-}" ]; then WORKER_ARGS+=(--generator-model "$GENERATOR_MODEL"); fi
 if [ -n "${GENERATOR_KEY_ENV:-}" ]; then WORKER_ARGS+=(--generator-key-env "$GENERATOR_KEY_ENV"); fi
+# Cross-session consolidation stays off unless CONSOLIDATE_PROVIDER selects a
+# generator; secrets ride the worker's --consolidate-key-env mechanism.
+WORKER_ARGS+=(--consolidate-generator "${CONSOLIDATE_PROVIDER:-off}")
+if [ -n "${CONSOLIDATE_ENDPOINT:-}" ]; then WORKER_ARGS+=(--consolidate-url "$CONSOLIDATE_ENDPOINT"); fi
+if [ -n "${CONSOLIDATE_MODEL:-}" ]; then WORKER_ARGS+=(--consolidate-model "$CONSOLIDATE_MODEL"); fi
+if [ -n "${CONSOLIDATE_KEY_ENV:-}" ]; then WORKER_ARGS+=(--consolidate-key-env "$CONSOLIDATE_KEY_ENV"); fi
+if [ -n "${CONSOLIDATE_TIMEOUT:-}" ]; then WORKER_ARGS+=(--consolidate-timeout "$CONSOLIDATE_TIMEOUT"); fi
+# ALLOW_SYNTHETIC=1 is the single demo-only opt-in for synthetic generators
+# (placeholder candidates and placeholder consolidation summaries).
+if [ "${ALLOW_SYNTHETIC:-}" = 1 ]; then WORKER_ARGS+=(--allow-synthetic); fi
 WEB_ARGS=(--profile "$PROFILE" --profiles-root "$PROFILES_ROOT" --addr "127.0.0.1:$PORT" --web-dir "$ROOT/web/dist" --semantic-provider "$SEMANTIC_PROVIDER_ARG" --asr-provider "${ASR_PROVIDER:-off}")
 for value in EMBED_ENDPOINT EMBED_MODEL EMBED_DIMS; do
   if [ -n "${!value:-}" ]; then

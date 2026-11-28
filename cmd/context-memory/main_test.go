@@ -741,6 +741,7 @@ func TestReadOnlyServerExposesOnlyReadTools(t *testing.T) {
 		"get_evidence_context", "search_memory", "build_context", "get_current_context",
 		"list_memory_links", "get_speaker_projection", "list_speaker_bindings",
 		"list_highlights", "build_context_brief", "get_decision_trail",
+		"list_consolidations",
 	}
 	if len(got) != len(wantRead) {
 		t.Fatalf("read-only server exposes %d tools %v, want %d", len(got), got, len(wantRead))
@@ -875,6 +876,52 @@ func TestBuildContextToolSmoke(t *testing.T) {
 	}
 	if len(v2.Items) == 0 || len(v2.Sufficiency) == 0 {
 		t.Fatalf("v2 fields/recall missing: %s", b)
+	}
+	tools, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundFusion := false
+	for _, tool := range tools.Tools {
+		schema, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		}
+		if err := json.Unmarshal(schema, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if tool.Name == "build_context" {
+			foundFusion = len(decoded.Properties["fusion"]) > 0
+		}
+		if tool.Name == "get_current_context" && len(decoded.Properties["fusion"]) > 0 {
+			t.Fatal("projection exposed fusion")
+		}
+	}
+	if !foundFusion {
+		t.Fatal("build_context schema omits fusion")
+	}
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "build_context", Arguments: map[string]any{
+		"query": "同步", "mode": "lexical", "retrieval_version": "v2", "fusion": "rrf",
+	}})
+	if err != nil || res.IsError {
+		t.Fatalf("rrf MCP: %v %+v", err, res)
+	}
+	b, _ = json.Marshal(res.StructuredContent)
+	var experiment contextbuild.Package
+	if err := json.Unmarshal(b, &experiment); err != nil {
+		t.Fatal(err)
+	}
+	if experiment.Trace.Fusion != "rrf" || len(experiment.Ranking) == 0 || experiment.Ranking[0].Ranks[contextbuild.SourceLexical] <= 0 {
+		t.Fatalf("rrf MCP output: %s", b)
+	}
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "build_context", Arguments: map[string]any{
+		"query": "同步", "retrieval_version": "v2", "fusion": "rrf", "topic_ids": []string{"topic:sync"},
+	}})
+	if err != nil || !res.IsError {
+		t.Fatalf("topic-scoped rrf accepted: %v %+v", err, res)
 	}
 
 }

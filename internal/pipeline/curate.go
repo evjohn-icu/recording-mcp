@@ -14,7 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
+	"recordingmcp/internal/semantic"
+	"recordingmcp/internal/worker"
 )
 
 // defaultCuratorTimeout bounds one external curator run. The curator is an
@@ -26,14 +29,9 @@ const defaultCuratorTimeout = 15 * time.Minute
 // for the job error message.
 const maxCuratorOutputBytes = 4 << 10
 
-// CurateHandler is the curate-stage executor: after a publish commits, it runs
-// the configured curator command once and then applies the same validation
-// rules as cmd/context-associate to the proposal file that run produced.
-//
-// The handler never reads memory on the curator's behalf. The curator receives
-// the database path only so its MCP client can point at the same file, and it
-// writes proposals to a path the handler chooses; validation and writing stay
-// in this process, so an agent cannot bypass the evidence rules.
+// CurateHandler publishes bounded current-note input for the built-in curator.
+// External MCP commands retain their DB scope. Both paths recheck sources,
+// write proposed links and complete the job in one lease-guarded transaction.
 type CurateHandler struct {
 	DB               *sql.DB
 	DBPath           string        // absolute database path, handed to the command as CONTEXT_DB
@@ -41,6 +39,7 @@ type CurateHandler struct {
 	Timeout          time.Duration // 0 uses defaultCuratorTimeout
 	Model            string        // recorded in memory_links.model
 	ProcessorVersion string
+	Semantic         semantic.SemanticRetriever
 }
 
 // Execute implements worker.Executor. It reads conversation_id and
@@ -87,7 +86,11 @@ func (h *CurateHandler) Execute(ctx context.Context, job process.Job) (string, e
 		return "curate:" + version + "+skipped:superseded", nil
 	}
 
-	output, workDir, err := h.runCurator(ctx, payload.ConversationID, version)
+	input, err := BuildCuratorInput(ctx, h.DB, payload.ConversationID, version, h.Semantic)
+	if err != nil {
+		return "", err
+	}
+	output, workDir, err := h.runCurator(ctx, input)
 	if workDir != "" {
 		defer os.RemoveAll(workDir)
 	}
@@ -99,47 +102,83 @@ func (h *CurateHandler) Execute(ctx context.Context, job process.Job) (string, e
 	if err != nil {
 		return "", fmt.Errorf("pipeline: read curator proposals: %w (command output: %s)", err, output)
 	}
-	// A publish or manual annotation commit may have landed while the curator
-	// ran: never validate or write proposals derived from a superseded version.
-	current, err = currentAnnotationVersion(ctx, h.DB, payload.ConversationID)
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	finish := func(ref string) (string, error) {
+		if err := process.CompleteTx(ctx, tx, job.ID, job.LeaseToken, ref, time.Now()); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		return ref, worker.ErrFinalized
+	}
+	current, err = currentAnnotationVersion(ctx, tx, payload.ConversationID)
 	if err != nil {
 		return "", err
 	}
 	if current != version {
-		return "curate:" + version + "+skipped:superseded", nil
+		return finish("curate:" + version + "+skipped:source-changed")
 	}
-	validated, err := ValidateTopicLinks(ctx, h.DB, proposals)
+	sources, err := readCuratorSources(ctx, tx, payload.ConversationID)
+	if err != nil {
+		return "", err
+	}
+	if curatorHash(sources) != input.sourceManifest {
+		return finish("curate:" + version + "+skipped:source-changed")
+	}
+	// External commands keep the public validator's scope, while every cited
+	// source is rechecked for current speech inside the commit transaction.
+	for _, p := range proposals {
+		for _, id := range []string{p.FromTopicID, p.ToTopicID} {
+			var exists bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM topics WHERE id=?)`, id).Scan(&exists); err != nil {
+				return "", err
+			}
+			if !exists {
+				return finish("curate:" + version + "+skipped:source-changed")
+			}
+		}
+		for _, id := range p.EvidenceTurnIDs {
+			var exists bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM turns t WHERE t.id=? AND `+memory.CurrentSpeechTurnPredicate("t")+` AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient'))`, id).Scan(&exists); err != nil {
+				return "", err
+			}
+			if !exists {
+				return finish("curate:" + version + "+skipped:source-changed")
+			}
+		}
+	}
+	validated, err := validateTopicLinks(ctx, tx, proposals)
 	if err != nil {
 		return "", fmt.Errorf("pipeline: validate curator proposals: %w", err)
 	}
 	accepted := 0
 	for _, v := range validated {
-		if v.Status != LinkStatusRejected {
+		if v.Status == linkStatusValidated {
 			accepted++
 		}
 	}
+	stored, err := insertLinksTx(ctx, tx, h.Model, validated, time.Now())
+	if err != nil {
+		return "", fmt.Errorf("pipeline: store curator proposals: %w", err)
+	}
 	written := 0
-	if accepted > 0 {
-		stored, err := InsertLinks(ctx, h.DB, h.Model, validated, time.Now())
-		if err != nil {
-			return "", fmt.Errorf("pipeline: store curator proposals: %w", err)
-		}
-		for _, l := range stored {
-			switch l.Outcome {
-			case LinkInserted, LinkRefreshed:
-				written++
-			}
+	for _, l := range stored {
+		if l.Outcome == LinkInserted || l.Outcome == LinkRefreshed {
+			written++
 		}
 	}
-	rejected := len(validated) - accepted
-	return "curate:" + version + "+proposals:" + strconv.Itoa(accepted) +
-		"+rejected:" + strconv.Itoa(rejected) + "+written:" + strconv.Itoa(written), nil
+	return finish("curate:" + version + "+proposals:" + strconv.Itoa(accepted) + "+rejected:" + strconv.Itoa(len(validated)-accepted) + "+written:" + strconv.Itoa(written))
 }
 
 // currentAnnotationVersion reads the annotation version currently stored for
 // a conversation. A missing conversation is an error; callers skip a job
 // only when the conversation exists under a different version.
-func currentAnnotationVersion(ctx context.Context, db *sql.DB, conversationID string) (string, error) {
+func currentAnnotationVersion(ctx context.Context, db curatorQueryer, conversationID string) (string, error) {
 	var version string
 	err := db.QueryRowContext(ctx, `SELECT annotation_version FROM conversations WHERE id = ?`, conversationID).Scan(&version)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -157,12 +196,23 @@ func currentAnnotationVersion(ctx context.Context, db *sql.DB, conversationID st
 // output plus the scratch directory (empty only when the directory could not
 // be created); the caller removes that directory and reads proposals.json
 // from it, so cleanup never guesses a path.
-func (h *CurateHandler) runCurator(ctx context.Context, conversationID, version string) (string, string, error) {
+func (h *CurateHandler) runCurator(ctx context.Context, input CuratorInput) (string, string, error) {
 	dir, err := os.MkdirTemp("", "context-curate-")
 	if err != nil {
 		return "", "", fmt.Errorf("pipeline: create curator work dir: %w", err)
 	}
 	proposalsPath := filepath.Join(dir, "proposals.json")
+	candidatesPath := filepath.Join(dir, "candidates.json")
+	data, err := json.Marshal(input)
+	if err != nil {
+		return "", dir, err
+	}
+	if len(data) > maxCuratorInputBytes {
+		return "", dir, errors.New("curator input exceeds 2 MiB")
+	}
+	if err = os.WriteFile(candidatesPath, data, 0600); err != nil {
+		return "", dir, err
+	}
 	timeout := h.Timeout
 	if timeout <= 0 {
 		timeout = defaultCuratorTimeout
@@ -174,8 +224,9 @@ func (h *CurateHandler) runCurator(ctx context.Context, conversationID, version 
 	cmd.Env = append(os.Environ(),
 		"CONTEXT_DB="+h.DBPath,
 		"CONTEXT_PROPOSALS="+proposalsPath,
-		"CONTEXT_CURATE_CONVERSATION="+conversationID,
-		"CONTEXT_CURATE_VERSION="+version,
+		"CONTEXT_CURATE_CONVERSATION="+input.ConversationID,
+		"CONTEXT_CURATE_VERSION="+input.AnnotationVersion,
+		"CONTEXT_CURATE_INPUT="+candidatesPath,
 	)
 	out := &cappedBuffer{limit: maxCuratorOutputBytes}
 	cmd.Stdout = out

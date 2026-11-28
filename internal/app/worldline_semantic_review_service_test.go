@@ -70,8 +70,8 @@ func TestWorldlineReviewAcceptReopenReplayAndCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range append(detail.Entries, detail.UnknownEntries...) {
-		if e.SemanticSuggestion != nil {
-			acceptedSuggestion = e.SemanticSuggestion
+		if len(e.SemanticSuggestions) > 0 {
+			acceptedSuggestion = e.SemanticSuggestions[0]
 		}
 	}
 	if acceptedSuggestion == nil || acceptedSuggestion.RequiresReview || acceptedSuggestion.ReviewStatus != "accept" {
@@ -166,6 +166,7 @@ func TestWorldlineSemanticReviewRejectsSupersededSuggestion(t *testing.T) {
 	}
 	old := makeSuggestion("suggestion-old", now)
 	latest := makeSuggestion("suggestion-latest", now.Add(time.Second))
+	latest.StructuredData["candidate_pair_id"] = old.StructuredData["candidate_pair_id"]
 	if _, err := events.Ingest(ctx, []plane.Event{old, latest}); err != nil {
 		t.Fatal(err)
 	}
@@ -186,8 +187,8 @@ func TestWorldlineSemanticReviewRejectsSupersededSuggestion(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, current := range append(detail.Entries, detail.UnknownEntries...) {
-		if current.ID == entry.ID && (current.SemanticSuggestion == nil || current.SemanticSuggestion.SuggestionID != latest.ID || current.SemanticSuggestion.ReviewStatus != "accept") {
-			t.Fatalf("review did not apply to latest suggestion (version %s): %+v", version, current.SemanticSuggestion)
+		if current.ID == entry.ID && (len(current.SemanticSuggestions) != 1 || current.SemanticSuggestions[0].SuggestionID != latest.ID || current.SemanticSuggestions[0].ReviewStatus != "accept") {
+			t.Fatalf("review did not apply to latest suggestion (version %s): %+v", version, current.SemanticSuggestions)
 		}
 	}
 }
@@ -216,6 +217,7 @@ func TestWorldlineSemanticReviewRejectAndInsufficientStaySeparateFromRelation(t 
 			now := time.Now().UTC()
 			id := "suggestion-" + decision
 			event := plane.Event{ID: id, Type: "worldline.semantic", Timestamp: now, ObservedAt: now, RecordedAt: &now, Source: "local-web", Content: "suggestion", Confidence: .8, StructuredData: map[string]any{"scope": "profile-review-decision-" + decision, "origin": "worldline", "semantic_status": "review_required", "relation": "unrelated", "model": "test-model", "weights_version": "weights-v1", "source_snapshot_version": worldlineSourceFingerprint(topics), "entry_id": entry.ID, "source_note_ids": notes, "source_note_versions": versions, "references": evidenceStrings(refs), "source_subjects": subjects}}
+			event.StructuredData["candidate_pair_id"] = "pair-" + decision
 			if _, err := events.Ingest(ctx, []plane.Event{event}); err != nil {
 				t.Fatal(err)
 			}
@@ -233,7 +235,7 @@ func TestWorldlineSemanticReviewRejectAndInsufficientStaySeparateFromRelation(t 
 			found := false
 			for _, current := range append(detail.Entries, detail.UnknownEntries...) {
 				if current.ID == entry.ID {
-					found = current.SemanticSuggestion != nil && current.SemanticSuggestion.Relation == "unrelated" && current.SemanticSuggestion.ReviewStatus == decision && !current.SemanticSuggestion.RequiresReview
+					found = len(current.SemanticSuggestions) == 1 && current.SemanticSuggestions[0].Relation == "unrelated" && current.SemanticSuggestions[0].ReviewStatus == decision && !current.SemanticSuggestions[0].RequiresReview
 				}
 			}
 			if !found {
@@ -275,6 +277,7 @@ func TestWorldlineSemanticReviewAndSuggestionArePurgedWhenSourceIsForgotten(t *t
 	}
 	now := time.Now().UTC()
 	suggestion := plane.Event{ID: "suggestion-to-forget", Type: "worldline.semantic", Timestamp: now, ObservedAt: now, RecordedAt: &now, Source: "local-web", Content: "suggestion", Confidence: .8, StructuredData: map[string]any{"scope": scope, "origin": "worldline", "semantic_status": "review_required", "relation": "unrelated", "model": "test-model", "weights_version": "weights-v1", "source_snapshot_version": worldlineSourceFingerprint(topics), "entry_id": entry.ID, "source_note_ids": notes, "source_note_versions": versions, "references": evidenceStrings(refs), "source_subjects": subjects}}
+	suggestion.StructuredData["candidate_pair_id"] = "pair-forget"
 	if _, err := events.Ingest(ctx, []plane.Event{suggestion}); err != nil {
 		t.Fatal(err)
 	}

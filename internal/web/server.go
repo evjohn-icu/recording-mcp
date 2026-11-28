@@ -161,6 +161,9 @@ func New(cfg Config) (*Server, error) {
 		worldline := cfg.Worldline
 		if worldline == nil {
 			worldline = &app.WorldlineService{Time: cfg.TimeService, DecisionEngine: cfg.WorldlineDecision}
+			if cfg.Service != nil && cfg.Service.Semantic != nil && !strings.HasPrefix(cfg.Service.Semantic.Describe(), "hash-ngram-v1/") {
+				worldline.Semantic = cfg.Service.Semantic
+			}
 		}
 		if s.decisionTrail == nil {
 			s.decisionTrail = &app.DecisionTrailService{Worldline: worldline, Time: cfg.TimeService}
@@ -169,6 +172,7 @@ func New(cfg Config) (*Server, error) {
 		s.registerDecisionRoutes(mux, profileScope)
 	}
 	s.registerHighlightRoutes(mux)
+	s.registerConsolidationRoutes(mux)
 	s.registerCorrectionRoutes(mux)
 	s.registerForgetRoutes(mux)
 	mux.HandleFunc("/", s.handleCatchAll)

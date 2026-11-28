@@ -1,287 +1,168 @@
 #!/usr/bin/env python3
-"""Curator command for the pipeline curate stage.
-
-One run proposes topic-to-topic links for one conversation. The worker
-invokes it with CONTEXT_DB, CONTEXT_PROPOSALS, CONTEXT_CURATE_CONVERSATION and
-CONTEXT_CURATE_VERSION in the environment (see docs/associations.md); this
-script only reads the database and writes the proposals file — validation and
-storage happen in the worker process (ValidateTopicLinks + InsertLinks), so a
-bad proposal is rejected there with a reason, never silently stored.
-
-Judgment follows docs/curator-prompt.md. Ambient-sound content (broadcasts,
-device commands, lyrics, media playback) is excluded: clue chains are built
-from spoken conversation only. Evidence ids the model may cite are restricted
-to the real turn ids gathered here; anything else is dropped before writing.
-"""
+"""Propose topic links from the worker's bounded curator-input-v1 snapshot."""
+import datetime
 import json
+import math
 import os
-import sqlite3
 import sys
 import time
 import urllib.request
 
-DB = os.environ["CONTEXT_DB"]
-OUT = os.environ["CONTEXT_PROPOSALS"]
-CONV = os.environ.get("CONTEXT_CURATE_CONVERSATION", "")
-VERSION = os.environ.get("CONTEXT_CURATE_VERSION", "")
-URL = os.environ.get("CURATOR_MODEL_URL", "https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions")
-# The default is a non-reasoning model: glm-5.3-flash deliberates without a
-# bound on this judgment shape and exhausts any output budget before writing
-# content. CURATOR_MODEL / CURATOR_MODEL_URL / CURATOR_MAX_TOKENS can still
-# point a reasoning model at the task when someone wants to pay its thinking.
-MODEL = os.environ.get("CURATOR_MODEL", "doubao-seed-2.0-mini")
-KEY = os.environ.get("CURATOR_API_KEY") or os.environ.get("VOLC_API_KEY", "")
-PROXY = {"https": os.environ.get("HTTPS_PROXY", "http://172.22.23.201:6152")}
-opener = urllib.request.build_opener(urllib.request.ProxyHandler(PROXY))
-
-RELATIONS = ("same_topic", "follow_up", "contradiction", "update")
-
-SYSTEM = """你是本地记忆库的记忆策展人。你的任务是发现两个会话话题之间的关联并提出建议；建议由程序校验后保存，不会自动合并话题。
-只输出严格 JSON：{"proposals":[...]}，不要多余文字。
-
-relation 取四种之一：
-- same_topic：两次讨论说的是同一件事的不同表述。无序关系。
-- follow_up：后一次讨论是对前一次的直接延续或追问。有向关系，from_topic_id 写较早一轮的话题，to_topic_id 写较晚一轮的话题。
-- contradiction：两次讨论的说法相互矛盾。无序关系。
-- update：后一次讨论更新或修正了前一次的信息。有向关系，from 写较早，to 写较晚。
-
-每条提议的字段：kind（固定 "topic_link"）、from_topic_id、to_topic_id、relation、reason（≤500 字，说明证据中的原话支持了什么关系）、evidence_turn_ids（1 到 100 个轮次 ID）、confidence（0 到 1）。
-
-判断标准：同一实体、项目、设备、客户或需求在两个会话被讨论，就应提议 same_topic 或 follow_up，confidence 取 0.5–0.8 即可；提议只是 status=proposed 的候选，有人工复核把关，宁可提出可复核的建议，也不要漏掉真实关联。只有内容完全无关时才不提。
-
-示例（正确提议）：
-- 会话A话题「门禁与飞书合作咨询」与会话B话题「门禁布线方案建议」围绕同一门禁项目 → {"relation":"same_topic","confidence":0.6}
-- 会话A话题「工牌电池续航反馈」与会话B话题「电池结构改进」是同一产品问题的后续 → {"relation":"follow_up","from_topic_id":"较早会话的话题","to_topic_id":"较晚会话的话题","confidence":0.7}
-- 会话A「工厂能耗采集需求」与会话B「报餐群使用」内容无关 → 不提议
-
-硬性规则：
-- from_topic_id 与 to_topic_id 必须不同，且都必须来自提供的真实话题 ID。
-- evidence_turn_ids 只能引用提供的真实轮次 ID，严禁编造。
-- 没有足够证据就不要提议；宁可少提议，不要编造。只有两个话题都来自真实讨论且内容确实相关时才提议。
-"""
+MAX_INPUT_BYTES = 2 * 1024 * 1024
+RELATIONS = ('same_topic', 'follow_up', 'contradiction', 'update')
+SYSTEM = """你是本地记忆库的记忆策展人。只根据提供的标题、摘要及其真实来源提出关联，绝不新增事实或合并身份。输出严格 JSON：{"proposals":[...]}。
+每条字段为 kind（固定 topic_link）、from_topic_id、to_topic_id、relation、reason（非空且最多500字）、evidence_turn_ids（最多100个）、confidence（0到1）。
+same_topic表示同一件事的不同表述，contradiction表示说法矛盾，二者无序。follow_up表示直接延续或追问，update表示信息更新，二者from较早、to较晚。
+两端必须是不同的已提供topic，至少一端为target。引用只能来自两端已提供证据，且两端都必须有引用。不得编造ID。
+有向关系只依据earliest_mentioned_at/latest_mentioned_at：时间未知或范围重叠则不得提出。数组顺序不代表先后。
+同一实体、项目或设备在不同会话讨论可提出待人工复核的关系。没有足够证据则不提。输入truncated仅覆盖实际提供内容，不代表全部历史。"""
 
 
-def first_json_object(s):
-    """First complete top-level JSON object; a greedy regex would span two
-    sibling objects and produce malformed JSON."""
-    start = s.find("{")
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def timestamp(value):
+    if value is None:
+        return None
+    require(isinstance(value, str), 'invalid timestamp')
+    result = datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
+    require(result.tzinfo is not None, 'timestamp requires timezone')
+    return result
+
+
+def first_json_object(text):
+    start = text.find('{')
     if start < 0:
-        return ""
+        return ''
     depth, in_string, escaped = 0, False, False
-    for i in range(start, len(s)):
-        c = s[i]
+    for i in range(start, len(text)):
+        char = text[i]
         if escaped:
             escaped = False
-        elif c == "\\" and in_string:
+        elif char == '\\' and in_string:
             escaped = True
-        elif c == '"':
+        elif char == '"':
             in_string = not in_string
-        elif in_string:
-            pass
-        elif c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return s[start:i + 1]
-    return ""
+        elif not in_string:
+            if char == '{':
+                depth += 1
+            elif char == '}':
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1]
+    return ''
 
 
-from collections import Counter
+def read_input(conversation, version):
+    path = os.environ.get('CONTEXT_CURATE_INPUT')
+    require(path, 'CONTEXT_CURATE_INPUT is required')
+    with open(path, 'rb') as source:
+        raw = source.read(MAX_INPUT_BYTES + 1)
+    require(len(raw) <= MAX_INPUT_BYTES, 'curator input exceeds 2 MiB')
+    payload = json.loads(raw.decode('utf-8'))
+    require(isinstance(payload, dict) and payload.get('version') == 'curator-input-v1', 'unsupported curator input version')
+    require(payload.get('conversation_id') == conversation and payload.get('annotation_version') == version, 'curator input target mismatch')
+    require(isinstance(payload.get('source_fingerprint'), str) and len(payload['source_fingerprint']) == 64, 'invalid fingerprint')
+    require(type(payload.get('truncated')) is bool and isinstance(payload.get('semantic_status'), str), 'invalid metadata')
+    topics, target = {}, set()
+    for key in ('target_topics', 'other_topics'):
+        require(isinstance(payload.get(key), list), 'invalid topics array')
+        for topic in payload[key]:
+            require(isinstance(topic, dict), 'invalid topic')
+            tid = topic.get('id')
+            require(isinstance(tid, str) and tid and tid not in topics and isinstance(topic.get('title'), str), 'invalid topic identity')
+            for field in ('conversation_ids', 'conversation_titles'):
+                require(isinstance(topic.get(field), list) and all(isinstance(v, str) for v in topic[field]), 'invalid conversation metadata')
+            for field in ('lexical_rank', 'semantic_rank'):
+                require(type(topic.get(field)) is int and topic[field] >= 0, 'invalid branch rank')
+            require('earliest_mentioned_at' in topic and 'latest_mentioned_at' in topic, 'missing timestamps')
+            timestamp(topic['earliest_mentioned_at'])
+            timestamp(topic['latest_mentioned_at'])
+            topics[tid] = topic
+            if key == 'target_topics':
+                target.add(tid)
+    by_topic, supplied = {tid: set() for tid in topics}, set()
+    for key, cap in (('target_evidence', 200), ('other_evidence', 120)):
+        require(isinstance(payload.get(key), list) and len(payload[key]) <= cap, 'invalid evidence array')
+        for evidence in payload[key]:
+            require(isinstance(evidence, dict), 'invalid evidence row')
+            for field in ('source_note_id', 'source_note_version', 'kind', 'summary'):
+                require(isinstance(evidence.get(field), str), 'invalid evidence field')
+            require(evidence['summary'].strip() and len(evidence['summary']) <= 1000, 'invalid summary')
+            ids, tids = evidence.get('evidence_turn_ids'), evidence.get('topic_ids')
+            require(isinstance(ids, list) and 0 < len(ids) <= 100 and all(isinstance(v, str) and v for v in ids), 'invalid evidence ids')
+            require(isinstance(tids, list) and tids and all(isinstance(tid, str) and tid in topics for tid in tids), 'invalid evidence topics')
+            for tid in tids:
+                require((tid in target) == (key == 'target_evidence'), 'evidence scope mismatch')
+                by_topic[tid].update(ids)
+            supplied.update(ids)
+    allowed = payload.get('allowed_evidence_turn_ids')
+    require(isinstance(allowed, list) and all(isinstance(v, str) for v in allowed) and allowed == sorted(supplied), 'allowed ids must equal supplied evidence')
+    return payload, topics, target, by_topic
 
 
-def bigrams(s):
-    s = "".join((s or "").split())
-    return {s[i:i + 2] for i in range(len(s) - 1)} or {s}
-
-
-def pair_containment(target_texts, other_title):
-    """Max over target texts of |bigrams(t) ∩ bigrams(o)| / |bigrams(t)|.
-
-    Containment against one target text at a time; scoring an other-title
-    against the concatenated blob dilutes every pair to noise.
-    """
-    ob = bigrams(other_title)
-    best = 0.0
-    for t in target_texts:
-        tb = bigrams(t)
-        if tb and ob:
-            best = max(best, len(tb & ob) / len(tb))
-    return best
-
-
-def rows(conn, sql, args=()):
-    cols = [d[0] for d in cur.description] if (cur := conn.execute(sql, args)) else []
-    return [dict(zip(cols, r)) for r in cur.fetchall()]
-
-
-def speech_turn_ids(conn):
-    """Turn ids that are not classified ambient (missing class counts as speech)."""
-    return {r[0] for r in conn.execute(
-        "SELECT id FROM turns WHERE id NOT IN (SELECT turn_id FROM turn_classes WHERE class='ambient')")}
+def validate_proposals(proposals, topics, target, by_topic):
+    require(isinstance(proposals, list) and len(proposals) <= 500, 'invalid proposals array')
+    kept = []
+    for p in proposals:
+        require(isinstance(p, dict) and p.get('kind') == 'topic_link', 'invalid proposal kind')
+        a, b = p.get('from_topic_id'), p.get('to_topic_id')
+        require(isinstance(a, str) and isinstance(b, str) and a in topics and b in topics and a != b, 'invalid endpoints')
+        require(a in target or b in target, 'proposal must include target')
+        require(p.get('relation') in RELATIONS, 'invalid relation')
+        ids = p.get('evidence_turn_ids')
+        require(isinstance(ids, list) and 0 < len(ids) <= 100 and all(isinstance(v, str) for v in ids), 'invalid proposal evidence')
+        refs = set(ids)
+        require(refs <= by_topic[a] | by_topic[b] and refs & by_topic[a] and refs & by_topic[b], 'evidence must cite both supplied endpoints')
+        reason, confidence = p.get('reason'), p.get('confidence')
+        require(isinstance(reason, str) and reason.strip() and len(reason) <= 500, 'invalid reason')
+        require(type(confidence) in (int, float) and math.isfinite(confidence) and 0 <= confidence <= 1, 'invalid confidence')
+        if p['relation'] in ('follow_up', 'update'):
+            dates = [timestamp(topics[tid][field]) for tid in (a, b) for field in ('earliest_mentioned_at', 'latest_mentioned_at')]
+            require(all(value is not None for value in dates) and dates[1] < dates[2], 'directed relation requires comparable timestamps')
+        kept.append({key: p[key] for key in ('kind', 'from_topic_id', 'to_topic_id', 'relation', 'reason', 'evidence_turn_ids', 'confidence')})
+    return kept
 
 
 def main():
-    if not CONV:
-        print("no CONTEXT_CURATE_CONVERSATION; nothing to do")
-        json.dump({"proposals": []}, open(OUT, "w", encoding="utf8"))
-        return
-    conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
-    conn.execute("pragma busy_timeout=5000")
-    speech = speech_turn_ids(conn)
+    conversation = os.environ.get('CONTEXT_CURATE_CONVERSATION', '')
+    version = os.environ.get('CONTEXT_CURATE_VERSION', '')
+    output_path = os.environ['CONTEXT_PROPOSALS']
+    payload, topics, target, by_topic = read_input(conversation, version)
+    if not payload['target_evidence'] or not payload['other_topics'] or not payload['other_evidence']:
+        proposals = []
+    else:
+        url = os.environ.get('CURATOR_MODEL_URL', 'https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions')
+        model = os.environ.get('CURATOR_MODEL', 'doubao-seed-2.0-mini')
+        key = os.environ.get('CURATOR_API_KEY') or os.environ.get('VOLC_API_KEY', '')
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({'https': os.environ.get('HTTPS_PROXY', 'http://172.22.23.201:6152')}))
+        body = json.dumps({'model': model, 'messages': [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
+                           'temperature': 0, 'max_tokens': int(os.environ.get('CURATOR_MAX_TOKENS', '2048'))}).encode()
+        for attempt in range(4):
+            try:
+                request = urllib.request.Request(url, data=body, headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'})
+                with opener.open(request, timeout=300) as response:
+                    result = json.load(response)
+                raw = result['choices'][0]['message'].get('content') or ''
+                parsed = json.loads(first_json_object(raw))
+                require(isinstance(parsed, dict) and 'proposals' in parsed, 'missing proposals')
+                proposals = parsed['proposals']
+                break
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(3 * (attempt + 1))
+        proposals = validate_proposals(proposals, topics, target, by_topic)
+    with open(output_path, 'w', encoding='utf-8') as output:
+        json.dump({'proposals': proposals}, output, ensure_ascii=False, allow_nan=False)
+    print(f'curator: {conversation[:24]} version={version} proposed={len(proposals)}')
 
-    # Target conversation: validated candidates with real evidence, speech only.
-    target_topics = {}   # topic_id -> title
-    target_evidence = set()
-    target_lines = []
-    for r in rows(conn, "SELECT kind, summary, topic_title, evidence_turn_ids_json FROM memory_candidates WHERE conversation_id=? AND status='validated'", (CONV,)):
-        ev = [e for e in json.loads(r["evidence_turn_ids_json"] or "[]") if e in speech]
-        if not ev or not r["summary"]:
-            continue
-        target_evidence.update(ev)
-        target_lines.append(f"- [{r['kind']}] {r['summary']}（主题：{r['topic_title']}）证据轮次：{','.join(ev[:4])}")
-    for r in rows(conn, """SELECT DISTINCT tp.topic_id, t.title FROM turn_topics tp
-        JOIN topics t ON t.id=tp.topic_id JOIN turns ON turns.id=tp.turn_id
-        WHERE turns.conversation_id=?""", (CONV,)):
-        if r["title"]:
-            target_topics[r["topic_id"]] = r["title"]
-    if not target_lines or not target_topics:
-        json.dump({"proposals": []}, open(OUT, "w", encoding="utf8"))
-        return
 
-    # Other conversations: rank their topics by title overlap with the target's
-    # titles and keep a bounded shortlist; the model judges only this set.
-    other = {}
-    for r in rows(conn, """SELECT DISTINCT tp.topic_id AS tid, t.title AS title, conv.title AS conv_title
-        FROM turn_topics tp JOIN topics t ON t.id=tp.topic_id
-        JOIN turns ON turns.id=tp.turn_id JOIN conversations conv ON conv.id=turns.conversation_id
-        WHERE turns.conversation_id!=?""", (CONV,)):
-        if not r["title"] or r["tid"] in target_topics:
-            continue
-        e = other.setdefault(r["tid"], {"title": r["title"], "convs": set()})
-        e["convs"].add(r["conv_title"][:40])
-    target_texts = list(target_topics.values()) + [ln.split("：", 1)[-1] for ln in target_lines]
-    all_titles = list(target_topics.values()) + [e["title"] for e in other.values()]
-    df = Counter(b for title in all_titles for b in bigrams(title))
-    rare_cut = max(2, len(all_titles) // 100)
-    target_blob = set()
-    for t in target_texts:
-        target_blob |= bigrams(t)
-
-    def rank_score(e):
-        ob = bigrams(e["title"])
-        contain = pair_containment(target_texts, e["title"])
-        # Rare shared bigrams (entity names like 展卓/门禁/交换机) break the
-        # flat containment ties toward genuinely related topics.
-        rare_shared = {b for b in ob if df[b] <= rare_cut} & target_blob
-        return contain + 0.25 * len(rare_shared) / max(len(ob), 1)
-
-    ranked = sorted(other.items(), key=lambda kv: -rank_score(kv[1]))
-    shortlist = ranked[:60]
-
-    other_evidence = set()
-    other_topic_lines = []
-    other_evidence_lines = []
-    if shortlist:
-        ids = [tid for tid, _ in shortlist]
-        q = ",".join("?" * len(ids))
-        for r in rows(conn, f"""SELECT c.topic_title, c.kind, c.summary, c.evidence_turn_ids_json
-            FROM memory_candidates c WHERE c.status='validated'
-            AND c.topic_title IN (SELECT title FROM topics WHERE id IN ({q}))""", ids):
-            ev = [e for e in json.loads(r["evidence_turn_ids_json"] or "[]") if e in speech]
-            if not ev:
-                continue
-            other_evidence.update(ev)
-            other_evidence_lines.append(f"- [{r['kind']}] {r['summary']}（主题：{r['topic_title']}）证据轮次：{','.join(ev[:4])}")
-        for tid, e in shortlist:
-            other_topic_lines.append(f"话题ID {tid}｜{e['title']}｜出现于：{'；'.join(sorted(e['convs'])[:3])}")
-        # Evidence lines are capped; the topic-id section is never truncated —
-        # the model can only cite ids it has seen.
-        other_evidence_lines = other_evidence_lines[:120]
-
-    allowed_evidence = target_evidence | other_evidence
-    user = (
-        f"目标会话话题（真实 ID）：\n" +
-        "\n".join(f"{tid}｜{title}" for tid, title in target_topics.items()) +
-        f"\n\n目标会话证据（可引用的轮次 ID）：\n" + "\n".join(target_lines) +
-        f"\n\n其他会话的话题（真实 ID，关联的另一端从这里选）：\n" + "\n".join(other_topic_lines) +
-        f"\n\n其他会话的证据（可引用的轮次 ID）：\n" + "\n".join(other_evidence_lines) +
-        f"\n\n请提出这两个会话话题之间的关联提议（没有把握就不提）。"
-    )
-
-    body = json.dumps({
-        "model": MODEL,
-        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
-        "temperature": 0, "max_tokens": int(os.environ.get("CURATOR_MAX_TOKENS", "2048")),
-    }).encode()
-    proposals = []
-    err, ok = None, False
-    for attempt in range(4):
-        try:
-            req = urllib.request.Request(URL, data=body, headers={
-                "Authorization": f"Bearer {KEY}", "Content-Type": "application/json"})
-            with opener.open(req, timeout=300) as r:
-                d = json.load(r)
-            raw = d["choices"][0]["message"].get("content") or ""
-            if os.environ.get("CURATOR_DEBUG"):
-                dbg = {"prompt_chars": len(user), "usage": d.get("usage"),
-                       "finish": d["choices"][0].get("finish_reason"),
-                       "reasoning": (d["choices"][0]["message"].get("reasoning_content") or "")[:3000],
-                       "raw": raw[:4000]}
-                json.dump(dbg, open(f"/tmp/curator-debug-{CONV[:24]}.json", "w", encoding="utf8"),
-                          ensure_ascii=False, indent=1)
-            m = first_json_object(raw)
-            if not m:
-                msg = d["choices"][0].get("message", {})
-                raise ValueError(
-                    f"no JSON in output: {raw[:80]!r} finish={d['choices'][0].get('finish_reason')!r} "
-                    f"usage={d.get('usage')} reasoning_len={len(msg.get('reasoning_content') or '')}")
-            proposals = json.loads(m).get("proposals", [])
-            ok = True
-            break
-        except Exception as e:
-            err = e
-            time.sleep(3 * (attempt + 1))
-    if not ok:
-        # A failed model call must fail the curate job so it is retried;
-        # writing an empty proposal file would fake a successful curation.
-        print(f"curator: model call failed: {err}", file=sys.stderr)
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as exc:
+        print(f'curator: {exc}', file=sys.stderr)
         sys.exit(1)
-
-    # Defensive filter: the model may only cite ids that exist in the provided
-    # sets; the worker re-validates everything anyway.
-    kept = []
-    for p in proposals:
-        if not isinstance(p, dict):
-            continue
-        if p.get("kind") != "topic_link":
-            continue
-        if p.get("relation") not in RELATIONS:
-            continue
-        if p.get("from_topic_id") not in target_topics or p.get("to_topic_id") not in set(target_topics) | set(other):
-            continue
-        if p.get("from_topic_id") == p.get("to_topic_id"):
-            continue
-        ev = [e for e in (p.get("evidence_turn_ids") or []) if e in allowed_evidence]
-        if not ev:
-            continue
-        try:
-            conf = float(p.get("confidence", 0))
-        except (TypeError, ValueError):
-            conf = 0
-        kept.append({
-            "kind": "topic_link",
-            "from_topic_id": p["from_topic_id"],
-            "to_topic_id": p["to_topic_id"],
-            "relation": p["relation"],
-            "reason": str(p.get("reason", ""))[:500],
-            "evidence_turn_ids": ev[:100],
-            "confidence": min(max(conf, 0.0), 1.0),
-        })
-
-    json.dump({"proposals": kept}, open(OUT, "w", encoding="utf8"), ensure_ascii=False)
-    print(f"curator: {CONV[:24]} version={VERSION} proposed={len(kept)}/{len(proposals)} error={err if proposals == [] and err else ''}")
-
-
-if __name__ == "__main__":
-    main()

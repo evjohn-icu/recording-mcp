@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"recordingmcp/internal/audioanalysis"
+	"recordingmcp/internal/consolidate"
 	"recordingmcp/internal/contextbrief"
 	"recordingmcp/internal/contextbuild"
 	"recordingmcp/internal/memory"
@@ -47,6 +48,11 @@ type Service struct {
 	ManagedIndexDir  string
 	ManagedBackupDir string
 	ForgetPlane      *plane.Service
+
+	// Consolidations serves optional cross-session consolidation
+	// registrations. Nil disables the HTTP surface explicitly instead of
+	// hiding registrations; the HTTP layer never calls a model itself.
+	Consolidations *consolidate.Service
 
 	audioRoot string
 }

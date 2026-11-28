@@ -132,6 +132,10 @@ export interface WorldlineSemanticSuggestion {
   requires_review: boolean
   suggestion_id: string
   review_status?: 'accept' | 'reject' | 'insufficient' | 'reopen' | string
+  candidate_pair_id?: string
+  cross_thread?: boolean
+  earlier_topic_title?: string
+  later_topic_title?: string
 }
 
 export type WorldlineMentionRelation = 'first_mention' | 'subsequent_mention' | 'repeated_statement' | 'plan' | 'human_correction' | 'human_reality_change' | 'review_required' | string
@@ -169,7 +173,7 @@ export interface WorldlineThreadEntry {
   claim: WorldlineClaim
   evidence: WorldlineEvidence[]
   conversation_ids: string[]
-  semantic_suggestion?: WorldlineSemanticSuggestion
+  semantic_suggestions?: WorldlineSemanticSuggestion[]
 }
 
 export interface WorldlineThreadsResponse {

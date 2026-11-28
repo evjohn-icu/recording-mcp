@@ -56,11 +56,12 @@ make build
 | `list_speaker_bindings` | 列出一个录音（可限定某个标签）的全部说话人绑定行，含状态、版本与修订，供审计 |
 | `list_highlights` | 读取指定录音的用户重点、来源修订和 `needs_relink` 状态。 [记忆重点与上下文简报](memory-highlights-context-brief.md) |
 | `build_context_brief` | 从显式指定的人物、话题、会话或项目来源构建确定性只读简报。 [记忆重点与上下文简报](memory-highlights-context-brief.md) |
+| `list_consolidations` | 只读列出显式归纳注册（`{"consolidations":[...]}`）；带 `registration_id` 时直接返回现场复核的单条 View。列表无正文，来源变化时单项隐藏旧结果；只读模式也提供。 [跨会话归纳](memory-highlights-context-brief.md#跨会话归纳) |
 | `get_decision_trail` | 只读查询指定话题的决策候选、确认、取代和待解决记录。 [决策轨迹工具](#决策轨迹工具) |
 
 上表中的 `list_conversations`、`get_evidence_context` 与 `search_memory` 是与既有工具不同的检索契约：它们不走 `query_context` / `get_conversation_context` 的 offset 分页，而是返回游标（`next_cursor`），下一页请求把游标原样带回 `cursor` 字段。时间过滤字段（`started_after` / `started_before`）为 RFC 3339 字符串，且只对录音开始时间已知的会话生效；有界查询会排除开始时间未知的会话。`list_conversations` 的 `status` 只接受 `pending` / `partial`（大小写不敏感），语义与 `get_processing_status` 的 `analysis_status` 一致；`limit` 缺省 20、上限 100。`search_memory` 的 `limit` 同理，多读一条记录判断是否有下一页。
 
-记忆家族共 22 个工具（17 个只读、5 个写入）。`--read-only` 只注册只读工具。同一二进制还提供 8 个事件原型工具。 [事件工具契约](contract.md)
+记忆家族的写工具只在可写模式注册，`--read-only` 只提供只读工具。同一二进制还提供 8 个事件原型工具。 [事件工具契约](contract.md)
 
 `build_context` 与 `get_current_context` 的语义召回由 `--semantic-provider` 控制（`off|hash|openai`，默认使用确定性的离线 `hash`）。`--semantic-dims` 默认 256，OpenAI 兼容端点使用 `--semantic-endpoint` / `--semantic-model` / `--semantic-key-env` 配置。本地 Qwen3-Embedding 服务需要显式开启 `--semantic-input-type`。`bin/context-embed` 可离线构建语义索引，worker 在摄入和 publish 后增量索引，状态可查 `get_processing_status.indexing_status`（`pending|ready|failed|disabled`）。
 
@@ -69,6 +70,8 @@ make build
 上下文包先按条数和 UTF-8 字节预算挑选完整条目，再用剩余字节附加当前证据窗口。跳过超预算条目后仍会尝试后续候选。证据窗口只有在中心轮次当前有效、位于请求范围且符合剩余预算时才可返回。`trace.budget` 记录用量和省略的条目或证据轮次 ID，`gaps` 说明预算不足或证据缺失。
 
 `retrieval_version` 默认 `v1`。显式 `v2` 启用中文召回、预算前重排和证据充分性状态，评估端点由 `--sufficiency-url` 和 `--sufficiency-model` 配置。带 `query` 的 `v3` 请求要求选定的准入策略、匹配的 embedding 身份和 assessor。仓库发布记录中 v3 尚未通过真实门禁。 [检索配置](retrieval-quality-v2.md#使用) · [检索 v3 报告](engineering/retrieval-v3-report.md)
+
+MCP `build_context` 可显式选择 `fusion=rrf` 实验，仅支持 v2、非空 query、无 `now` 且无 `topic_ids`；省略或 `raw` 保持默认。实验 trace/ranking 公开直接分支排名，导航和确认链接不参与 RRF 直接排序。`get_current_context` 继续使用原检索配置。 [融合约束与诊断](retrieval-quality-v2.md#使用)
 
 `list_memory_links` 与 `review_memory_link` 服务于关联建议层（见 [associations.md](associations.md)）：提议由 `context-associate` 写入并停留在 `proposed`，只有显式复核才改变状态；确认不代表合并话题。已确认且未失效的关联会作为混合检索的一个排序分支（`retrieval_sources` 含 `confirmed_link`），proposed/rejected 仍然不参与检索。
 

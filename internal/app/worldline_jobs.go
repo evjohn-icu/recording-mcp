@@ -60,11 +60,14 @@ func (s *WorldlineService) EnqueueAnalysis(ctx context.Context, scope, requestID
 	if err != nil {
 		return WorldlineAnalysisJob{}, err
 	}
-	pairs, totalPairs := collectWorldlineSemanticPairs(topics, 10000)
+	pairs, totalPairs, candidateStatus, supplemental := s.collectSemanticPairCandidates(ctx, topics, 10000)
+	if err := ctx.Err(); err != nil {
+		return WorldlineAnalysisJob{}, err
+	}
 	if pairs == nil {
 		pairs = []semanticPair{}
 	}
-	if totalPairs > len(pairs) {
+	if totalPairs > 10000 {
 		return WorldlineAnalysisJob{}, errors.New("worldline snapshot exceeds 10000 semantic pairs")
 	}
 	refs := []EvidenceReference{}
@@ -84,7 +87,15 @@ func (s *WorldlineService) EnqueueAnalysis(ctx context.Context, scope, requestID
 			}
 		}
 	}
-	payload, err := json.Marshal(map[string]any{"scope": scope, "request_id": requestID, "source_snapshot_version": version, "pairs": pairs, "references": uniqueEvidenceRefs(refs), "source_note_versions": notes, "source_conversation_ids": uniqueSorted(conversations)})
+	candidateMetadata := map[string]any{"semantic_candidate_pair_count": totalPairs, "semantic_supplemental_pair_count": supplemental, "semantic_candidate_status": candidateStatus, "semantic_truncated": totalPairs > len(pairs)}
+	candidateMetadata["scope"] = scope
+	candidateMetadata["request_id"] = requestID
+	candidateMetadata["source_snapshot_version"] = version
+	candidateMetadata["pairs"] = pairs
+	candidateMetadata["references"] = uniqueEvidenceRefs(refs)
+	candidateMetadata["source_note_versions"] = notes
+	candidateMetadata["source_conversation_ids"] = uniqueSorted(conversations)
+	payload, err := json.Marshal(candidateMetadata)
 	if err != nil {
 		return WorldlineAnalysisJob{}, err
 	}
@@ -119,10 +130,14 @@ func (s *WorldlineService) RunAnalysisJob(ctx context.Context, scope, requestID 
 		return nil, err
 	}
 	var frozen struct {
-		Scope     string         `json:"scope"`
-		RequestID string         `json:"request_id"`
-		Version   string         `json:"source_snapshot_version"`
-		Pairs     []semanticPair `json:"pairs"`
+		Scope             string         `json:"scope"`
+		RequestID         string         `json:"request_id"`
+		Version           string         `json:"source_snapshot_version"`
+		Pairs             []semanticPair `json:"pairs"`
+		CandidateCount    int            `json:"semantic_candidate_pair_count"`
+		SupplementalCount int            `json:"semantic_supplemental_pair_count"`
+		CandidateStatus   string         `json:"semantic_candidate_status"`
+		Truncated         bool           `json:"semantic_truncated"`
 	}
 	if err := json.Unmarshal([]byte(payload), &frozen); err != nil || frozen.Scope != scope || frozen.RequestID != requestID || frozen.Version == "" || frozen.Pairs == nil {
 		return nil, errors.New("worldline job has an invalid frozen pair snapshot")
@@ -145,7 +160,7 @@ func (s *WorldlineService) RunAnalysisJob(ctx context.Context, scope, requestID 
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"job_id": jobID, "status": "complete", "version": frozen.Version, "semantic_status": summary.Status, "semantic_model": summary.Model, "semantic_weights_version": summary.WeightsVersion, "semantic_candidate_pair_count": summary.CandidatePairCount, "semantic_pair_count": summary.PairCount, "semantic_suggestion_count": summary.SuggestionCount, "semantic_truncated": false, "completed_pair_count": summary.CompletedPairCount, "remaining_pair_count": summary.RemainingPairCount, "failed_pair_count": summary.FailedPairCount}, nil
+	return map[string]any{"job_id": jobID, "status": "complete", "version": frozen.Version, "semantic_status": summary.Status, "semantic_model": summary.Model, "semantic_weights_version": summary.WeightsVersion, "semantic_candidate_pair_count": max(frozen.CandidateCount, len(frozen.Pairs)), "semantic_pair_count": len(frozen.Pairs), "semantic_suggestion_count": summary.SuggestionCount, "semantic_truncated": frozen.Truncated, "semantic_supplemental_pair_count": frozen.SupplementalCount, "semantic_candidate_status": frozen.CandidateStatus, "completed_pair_count": summary.CompletedPairCount, "remaining_pair_count": summary.RemainingPairCount, "failed_pair_count": summary.FailedPairCount}, nil
 }
 
 func (s *WorldlineService) AnalysisStatus(ctx context.Context, scope, jobID string) (WorldlineAnalysisJob, error) {
@@ -164,12 +179,15 @@ func (s *WorldlineService) AnalysisStatus(ctx context.Context, scope, jobID stri
 		job.Status = "complete"
 	}
 	var payload struct {
-		Version string         `json:"source_snapshot_version"`
-		Pairs   []semanticPair `json:"pairs"`
+		Version        string         `json:"source_snapshot_version"`
+		Pairs          []semanticPair `json:"pairs"`
+		CandidateCount int            `json:"semantic_candidate_pair_count"`
+		Truncated      bool           `json:"semantic_truncated"`
 	}
 	_ = json.Unmarshal([]byte(rawJob.PayloadJSON), &payload)
 	job.Version = payload.Version
-	job.SemanticCandidatePairCount = len(payload.Pairs)
+	job.SemanticCandidatePairCount = max(payload.CandidateCount, len(payload.Pairs))
+	job.SemanticTruncated = payload.Truncated
 	model, weights, known := "", "", false
 	if identity, ok := s.DecisionEngine.(worldlineModelIdentity); ok {
 		if m, w, e := identity.ModelIdentity(ctx); e == nil {

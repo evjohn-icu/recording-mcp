@@ -45,6 +45,8 @@ type Options struct {
 	MinimumSimilarity *float64
 	// RetrievalVersion selects the implementation under evaluation; empty is v1.
 	RetrievalVersion string
+	// Fusion is passed only to the retrieval pass; empty/raw are equivalent.
+	Fusion string
 	// RerankCandidateLimit bounds the v2 pre-budget reranker pool.
 	RerankCandidateLimit int
 	// LifecyclePath lists sources to forget before retrieval (v3 leakage).
@@ -648,6 +650,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 				MaxItems:             maxItems,
 				MaxBytes:             maxBytes,
 				Mode:                 m.mode,
+				Fusion:               opts.Fusion,
 				RetrievalVersion:     retrievalVersion,
 				RerankCandidateLimit: opts.RerankCandidateLimit,
 			})

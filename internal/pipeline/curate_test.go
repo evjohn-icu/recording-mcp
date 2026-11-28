@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/migrations"
 	"recordingmcp/internal/process"
+	"recordingmcp/internal/worker"
 )
 
 // curateJobs returns the idempotency key and payload of every curate job for a
@@ -183,7 +185,7 @@ func TestCurateHandlerStoresProposals(t *testing.T) {
 		Model:   "stub-curator",
 	}
 	ref, err := handler.Execute(ctx, claimCurateJob(t, db, "conv:1", version, "auto-v1"))
-	if err != nil {
+	if !errors.Is(err, worker.ErrFinalized) {
 		t.Fatalf("curate: %v", err)
 	}
 	if want := "curate:" + version + "+proposals:1+rejected:0+written:1"; ref != want {
@@ -205,7 +207,7 @@ func TestCurateHandlerStoresProposals(t *testing.T) {
 	}
 
 	// Running the same curation again is idempotent.
-	if ref, err := handler.Execute(ctx, claimCurateJob(t, db, "conv:1", version, "auto-v1")); err != nil {
+	if ref, err := handler.Execute(ctx, claimCurateJob(t, db, "conv:1", version, "auto-v1-replay")); !errors.Is(err, worker.ErrFinalized) {
 		t.Fatalf("replay curate: %v", err)
 	} else if !strings.Contains(ref, "written:0") {
 		t.Errorf("replay ref = %q, want no writes", ref)
@@ -219,11 +221,11 @@ func TestCurateHandlerStoresProposals(t *testing.T) {
 	bad := strings.Replace(proposal, `"t1"`, `"turn:missing"`, 1)
 	badHandler := &CurateHandler{DB: db, DBPath: "/tmp/unused.db", Command: "printf '%s' '" + bad + "' > \"$CONTEXT_PROPOSALS\"", Model: "stub-curator"}
 	ref, err = badHandler.Execute(ctx, claimCurateJob(t, db, "conv:1", version, "auto-v1-bad-evidence"))
-	if err != nil {
+	if !errors.Is(err, worker.ErrFinalized) {
 		t.Fatalf("curate with bad evidence: %v", err)
 	}
-	if !strings.Contains(ref, "+rejected:1+written:0") {
-		t.Errorf("ref = %q, want the rejected proposal counted", ref)
+	if !strings.Contains(ref, "+skipped:source-changed") {
+		t.Errorf("ref = %q, want source-changed", ref)
 	}
 	if links, err := ListLinks(ctx, db, LinkFilter{}); err != nil || len(links) != 1 {
 		t.Fatalf("links after rejected proposal = %+v, %v", links, err)
@@ -245,7 +247,7 @@ func TestCurateHandlerExportsCommandContract(t *testing.T) {
 		Model: "stub-curator",
 	}
 	ref, err := handler.Execute(context.Background(), claimCurateJob(t, db, "conv:7", "auto-abc123", "auto-abc123"))
-	if err != nil {
+	if !errors.Is(err, worker.ErrFinalized) {
 		t.Fatalf("curate: %v", err)
 	}
 	if ref != "curate:auto-abc123+proposals:0+rejected:0+written:0" {
@@ -467,7 +469,7 @@ func TestCurateStaleJobNeverWritesLinks(t *testing.T) {
 		t.Fatalf("no curate job payload for version %s: %+v", version, jobs)
 		return ""
 	}
-	v1Payload, v2Payload := payloadFor(v1), payloadFor(v2)
+	v1Payload := payloadFor(v1)
 
 	proposal := proposalJSON(t, db, "conv:1", "same_topic", "同一段讨论的两个话题")
 	side := filepath.Join(t.TempDir(), "ran.txt")
@@ -493,10 +495,13 @@ func TestCurateStaleJobNeverWritesLinks(t *testing.T) {
 		t.Fatalf("stale curation wrote links: %+v, %v", links, err)
 	}
 
+	if _, err := db.ExecContext(ctx, `UPDATE processing_jobs SET status='cancelled' WHERE stage='curate' AND payload_json=?`, v1Payload); err != nil {
+		t.Fatal(err)
+	}
 	// The v2 job is current work and must still write the link, which proves
 	// the guard is not over-broad.
-	ref, err = handler.Execute(ctx, process.Job{PayloadJSON: v2Payload})
-	if err != nil {
+	ref, err = handler.Execute(ctx, claimCurateJob(t, db, "conv:1", v2, "current-v2"))
+	if !errors.Is(err, worker.ErrFinalized) {
 		t.Fatalf("current curate: %v", err)
 	}
 	if want := "curate:" + v2 + "+proposals:1+rejected:0+written:1"; ref != want {
@@ -562,11 +567,11 @@ func TestCurateHandlerRechecksVersionBeforeWriting(t *testing.T) {
 	}
 	ctx := context.Background()
 	ref, err := handler.Execute(ctx, claimCurateJob(t, db, "conv:1", "auto-v1", "recheck"))
-	if err != nil {
+	if !errors.Is(err, worker.ErrFinalized) {
 		t.Fatalf("curate: %v", err)
 	}
-	if ref != "curate:auto-v1+skipped:superseded" {
-		t.Fatalf("ref = %q, want curate:auto-v1+skipped:superseded", ref)
+	if ref != "curate:auto-v1+skipped:source-changed" {
+		t.Fatalf("ref = %q, want source-changed", ref)
 	}
 	if _, err := os.Stat(side); err != nil {
 		t.Fatalf("curator did not run: %v", err)

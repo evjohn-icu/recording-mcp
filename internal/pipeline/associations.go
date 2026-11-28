@@ -205,6 +205,10 @@ type LinkFilter struct {
 // original fields and gains a RejectionReason. The error is only non-nil for a
 // database failure.
 func ValidateTopicLinks(ctx context.Context, db *sql.DB, proposals []LinkProposal) ([]ValidatedLink, error) {
+	return validateTopicLinks(ctx, db, proposals)
+}
+
+func validateTopicLinks(ctx context.Context, db curatorQueryer, proposals []LinkProposal) ([]ValidatedLink, error) {
 	// Collect the ids that need to exist so existence is resolved with one
 	// query per table instead of one query per proposal.
 	topicIDs := make([]string, 0, len(proposals)*2)
@@ -300,7 +304,7 @@ func rejectionReason(p LinkProposal, topics, turns, currentTurns map[string]bool
 
 // existingIDs returns the subset of ids present in the given table. The table
 // name is a package-internal constant, never caller input.
-func existingIDs(ctx context.Context, db *sql.DB, table string, ids []string) (map[string]bool, error) {
+func existingIDs(ctx context.Context, db curatorQueryer, table string, ids []string) (map[string]bool, error) {
 	found := map[string]bool{}
 	if len(ids) == 0 {
 		return found, nil
@@ -350,7 +354,7 @@ func existingIDs(ctx context.Context, db *sql.DB, table string, ids []string) (m
 // turnExistence resolves which turn ids exist and which of those belong to
 // the current transcript revision (legacy turns without attachment rows are
 // current). A superseded turn exists but is not current.
-func turnExistence(ctx context.Context, db *sql.DB, ids []string) (map[string]bool, map[string]bool, error) {
+func turnExistence(ctx context.Context, db curatorQueryer, ids []string) (map[string]bool, map[string]bool, error) {
 	existing := map[string]bool{}
 	current := map[string]bool{}
 	unique := make([]string, 0, len(ids))
@@ -467,14 +471,23 @@ type InsertedLink struct {
 // The model column keeps the first proposer: it attributes who first recorded
 // the tuple. All writes happen in a single transaction.
 func InsertLinks(ctx context.Context, db *sql.DB, model string, links []ValidatedLink, now time.Time) ([]InsertedLink, error) {
-	out := make([]InsertedLink, 0, len(links))
-
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("pipeline: insert links: begin: %w", err)
 	}
 	defer tx.Rollback()
+	out, err := insertLinksTx(ctx, tx, model, links, now)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("pipeline: insert links: commit: %w", err)
+	}
+	return out, nil
+}
 
+func insertLinksTx(ctx context.Context, tx *sql.Tx, model string, links []ValidatedLink, now time.Time) ([]InsertedLink, error) {
+	out := make([]InsertedLink, 0, len(links))
 	for _, l := range links {
 		if l.Kind != "topic_link" || l.Status != linkStatusValidated {
 			continue
@@ -543,9 +556,6 @@ func InsertLinks(ctx context.Context, db *sql.DB, model string, links []Validate
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("pipeline: insert links: commit: %w", err)
-	}
 	return out, nil
 }
 

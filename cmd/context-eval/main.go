@@ -50,6 +50,7 @@ func run() error {
 		embedKeyEnv           = flag.String("embed-key-env", "", "environment variable containing the embedding API key")
 		embedInputType        = flag.Bool("embed-input-type", false, "send the non-standard input_type field (needed by the bundled Qwen embedding server)")
 		retrievalVersion      = flag.String("retrieval-version", "v1", "retrieval implementation: v1|v2|v3")
+		fusion                = flag.String("fusion", "raw", "retrieval fusion: raw|rrf (rrf requires retrieval v2)")
 		rerankCandidateLimit  = flag.Int("rerank-candidate-limit", 64, "v2 candidate pool size before final budget (1..128)")
 		rerankDecisionURL     = flag.String("rerank-decision-url", "", "optional Decision service endpoint for explicitly enabled reranking")
 		rerankDecisionModel   = flag.String("rerank-decision-model", "", "Decision model name for reranking")
@@ -99,6 +100,12 @@ func run() error {
 	}
 	if *retrievalVersion != "v1" && *retrievalVersion != "v2" && *retrievalVersion != "v3" {
 		return fmt.Errorf("retrieval-version must be v1, v2 or v3")
+	}
+	if *fusion != "raw" && *fusion != "rrf" {
+		return fmt.Errorf("fusion must be raw or rrf")
+	}
+	if *fusion == "rrf" && *retrievalVersion != "v2" {
+		return fmt.Errorf("build_context: rrf requires retrieval_version v2")
 	}
 	var admissionPolicy *contextbuild.AdmissionPolicy
 	if raw := strings.TrimSpace(*admissionPolicyPath); raw != "" {
@@ -185,6 +192,7 @@ func run() error {
 		SemanticProviderConfigured: true,
 		MinimumSimilarity:          threshold,
 		RetrievalVersion:           *retrievalVersion,
+		Fusion:                     *fusion,
 		RerankCandidateLimit:       *rerankCandidateLimit,
 		Reranker:                   reranker,
 		Assessor:                   assessor,

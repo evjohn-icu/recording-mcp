@@ -1,12 +1,10 @@
 package generate
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 )
@@ -85,60 +83,9 @@ func (c *OpenAICompat) Generate(ctx context.Context, state string, evidenceTurnI
 	if c == nil {
 		return nil, "", errors.New("generate: nil OpenAICompat")
 	}
-	endpoint := strings.TrimSpace(c.Endpoint)
-	if endpoint == "" {
-		return nil, "", errors.New("generate: empty endpoint")
-	}
-	body, err := json.Marshal(chatRequest{
-		Model: c.Model,
-		Messages: []chatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userPrompt(state, evidenceTurnIDs)},
-		},
-		Temperature: c.Temperature,
-	})
+	content, err := ChatCompletion(ctx, ChatConfig{Endpoint: c.Endpoint, APIKey: c.APIKey, Model: c.Model, Temperature: c.Temperature, HTTPClient: c.HTTPClient}, systemPrompt, userPrompt(state, evidenceTurnIDs))
 	if err != nil {
-		return nil, "", fmt.Errorf("generate: encode request: %w", err)
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, "", fmt.Errorf("generate: build request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(c.APIKey) != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
-	}
-
-	client := c.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, "", fmt.Errorf("generate: request: %w", err)
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-	if err != nil {
-		return nil, "", fmt.Errorf("generate: read response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("generate: endpoint returned %s: %s", resp.Status, snippet(data))
-	}
-
-	var out chatResponse
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, "", fmt.Errorf("generate: decode response: %w", err)
-	}
-	if out.Error != nil && out.Error.Message != "" {
-		return nil, "", fmt.Errorf("generate: endpoint error: %s", out.Error.Message)
-	}
-	if len(out.Choices) == 0 {
-		return nil, "", fmt.Errorf("generate: empty choices: %s", snippet(data))
-	}
-	content := stripJSONFence(out.Choices[0].Message.Content)
-	if strings.TrimSpace(content) == "" {
-		return nil, "", errors.New("generate: empty completion content")
+		return nil, "", err
 	}
 	var parsed wireCandidates
 	if err := json.Unmarshal([]byte(content), &parsed); err != nil {

@@ -22,6 +22,7 @@ import (
 	"recordingmcp/internal/app"
 	"recordingmcp/internal/audioanalysis"
 	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/consolidate"
 	"recordingmcp/internal/contextbrief"
 	"recordingmcp/internal/contextbuild"
 	"recordingmcp/internal/decision"
@@ -306,6 +307,9 @@ func main() {
 			svc.ForgetPlane = events
 			svc.ManagedIndexDir = paths.Index
 			svc.ManagedBackupDir = paths.Backups
+			// The web surface only reads and enqueues; it never runs a
+			// generator itself, so no model configuration is added here.
+			svc.Consolidations = consolidate.New(store, store.DB())
 			importer, err := newImporter(store, paths.Audio)
 			if err != nil {
 				events.Close()
@@ -314,6 +318,9 @@ func main() {
 			}
 			timeSvc := &app.TimeService{Store: store, Events: events}
 			worldlineSvc := &app.WorldlineService{Time: timeSvc, DecisionEngine: worldlineEngine}
+			if retriever != nil && !strings.HasPrefix(retriever.Describe(), "hash-ngram-v1/") {
+				worldlineSvc.Semantic = retriever
+			}
 			return web.New(web.Config{
 				Service:           svc,
 				TimeService:       timeSvc,
@@ -453,6 +460,9 @@ func main() {
 	if *useSemanticIndex {
 		svc.ManagedIndexDir = indexDir
 	}
+	// The web surface only reads and enqueues; it never runs a generator
+	// itself, so no model configuration is added here.
+	svc.Consolidations = consolidate.New(store, store.DB())
 	if selectedProfile != "" {
 		paths, err := profileManager.Resolve(selectedProfile)
 		if err != nil {
@@ -467,6 +477,9 @@ func main() {
 	}
 	timeSvc := &app.TimeService{Store: store, Events: events}
 	worldlineSvc := &app.WorldlineService{Time: timeSvc, DecisionEngine: worldlineEngine}
+	if retriever != nil && !strings.HasPrefix(retriever.Describe(), "hash-ngram-v1/") {
+		worldlineSvc.Semantic = retriever
+	}
 	server, err := web.New(web.Config{
 		Service:               svc,
 		Importer:              importer,

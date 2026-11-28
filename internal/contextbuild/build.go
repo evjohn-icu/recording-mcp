@@ -115,6 +115,7 @@ type Request struct {
 	// runs without a clock stay byte-identical.
 	Now                  *time.Time `json:"now,omitempty"`
 	RetrievalVersion     string     `json:"retrieval_version,omitempty"`
+	Fusion               string     `json:"fusion,omitempty"`
 	RerankCandidateLimit int        `json:"rerank_candidate_limit,omitempty"`
 }
 
@@ -240,6 +241,7 @@ type Trace struct {
 	LinksExpanded  []LinkExpansion `json:"links_expanded"`
 	StaleFiltered  []string        `json:"stale_filtered"`
 	DecisionRerank bool            `json:"decision_rerank"`
+	Fusion         string          `json:"fusion,omitempty"`
 	Budget         BudgetTrace     `json:"budget"`
 	// Admission is present only for v3 requests that reached the gate.
 	Admission *AdmissionTrace `json:"admission,omitempty"`
@@ -288,14 +290,14 @@ type SemanticTrace struct {
 }
 
 // ItemRanking is the per-item retrieval provenance. It is emitted alongside the
-// items so a consumer can see why an item is in the package without changing
-// the item schema.
+// items so a consumer can see why it was retrieved without changing the item schema.
 type ItemRanking struct {
 	ItemID   string             `json:"item_id"`
 	Kind     string             `json:"kind"`
 	Sources  []string           `json:"retrieval_sources"`
 	Score    float64            `json:"retrieval_score"`
 	Branches map[string]float64 `json:"retrieval_branches,omitempty"`
+	Ranks    map[string]int     `json:"retrieval_ranks,omitempty"`
 	LinkIDs  []string           `json:"retrieval_link_ids,omitempty"`
 }
 
@@ -509,6 +511,8 @@ type candidate struct {
 	queryMatchTier uint8
 	// sources maps branch -> raw branch score (max per branch).
 	sources map[string]float64
+	// ranks maps direct lexical/semantic branches to their original backend rank.
+	ranks map[string]int
 	// linkIDs lists the confirmed links whose expansion contributed this item.
 	linkIDs []string
 }
@@ -521,6 +525,22 @@ func fusedScore(sources map[string]float64) float64 {
 		if raw, ok := sources[branch]; ok {
 			score += branchWeights[branch] * raw
 		}
+	}
+	return score
+}
+
+// rrfScore uses only direct lexical and semantic ranks. Navigation and
+// confirmed-link expansion remain outside the direct recall fusion.
+func rrfScore(c *candidate) float64 {
+	var score float64
+	if rank := c.ranks[SourceLexical]; rank > 0 {
+		score += 1.0 / float64(60+rank)
+	}
+	if rank := c.ranks[SourceSemantic]; rank > 0 {
+		score += 0.8 / float64(60+rank)
+	}
+	if score == 0 {
+		return fusedScore(c.sources)
 	}
 	return score
 }
@@ -566,11 +586,21 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 	if req.Mode == "hybrid" {
 		req.Mode = ModeHybrid
 	}
+	if req.Fusion != "" && req.Fusion != "raw" && req.Fusion != "rrf" {
+		return Package{}, errors.New("build_context: fusion must be raw or rrf")
+	}
 	if req.RetrievalVersion == "" {
 		req.RetrievalVersion = "v1"
 	}
 	if req.RetrievalVersion != "v1" && req.RetrievalVersion != "v2" && req.RetrievalVersion != "v3" {
 		return Package{}, errors.New("build_context: retrieval_version must be v1, v2 or v3")
+	}
+	fusion := req.Fusion
+	if fusion == "" {
+		fusion = "raw"
+	}
+	if fusion == "rrf" && req.RetrievalVersion != "v2" {
+		return Package{}, errors.New("build_context: rrf requires retrieval_version v2")
 	}
 	if req.RetrievalVersion == "v2" || req.RetrievalVersion == "v3" {
 		switch typed := rerank.(type) {
@@ -588,6 +618,14 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 	query := strings.TrimSpace(req.Query)
 	convID := strings.TrimSpace(req.ConversationID)
 	topics := normalizeIDs(req.TopicIDs)
+	if fusion == "rrf" {
+		if query == "" || req.Now != nil {
+			return Package{}, errors.New("build_context: rrf requires a non-empty query and no recency bonus")
+		}
+		if len(req.TopicIDs) > 0 {
+			return Package{}, errors.New("build_context: rrf does not support topic-scoped queries")
+		}
+	}
 	if query == "" && convID == "" && len(topics) == 0 {
 		return Package{}, errors.New("build_context: at least one of query, conversation_id, topic_ids is required")
 	}
@@ -617,6 +655,9 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 			StaleFiltered: []string{},
 		},
 	}
+	if fusion == "rrf" {
+		pkg.Trace.Fusion = "rrf"
+	}
 	pkg.Trace.Lexical.Query = query
 	pkg.Trace.Lexical.HitIDs = []string{}
 	pkg.Trace.Semantic.HitIDs = []string{}
@@ -629,7 +670,7 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 	// addItem applies the hard scope and staleness guards before one item can
 	// enter the candidate set. Every branch funnels through it, so no branch
 	// can leak out-of-scope or superseded content into the package.
-	addItem := func(item memory.Item, branch string, raw float64, evidence []string, linkIDs []string) (accepted bool, reason string, err error) {
+	addItem := func(item memory.Item, branch string, raw float64, rank int, evidence []string, linkIDs []string) (accepted bool, reason string, err error) {
 		if item.Stale {
 			return false, "stale", nil
 		}
@@ -656,7 +697,10 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 			}
 			item.EvidenceTurnIDs = append([]string(nil), filteredEvidence...)
 		}
-		candidates.add(item, branch, raw, filteredEvidence, linkIDs)
+		if fusion != "rrf" {
+			rank = 0
+		}
+		candidates.add(item, branch, raw, rank, filteredEvidence, linkIDs)
 		return true, "accepted", nil
 	}
 
@@ -677,7 +721,7 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 			if len(item.EvidenceTurnIDs) == 0 && isNoteKind(item.Kind) {
 				item.EvidenceTurnIDs = ev
 			}
-			if _, _, err := addItem(item, branch, 1.0, ev, linkIDs); err != nil {
+			if _, _, err := addItem(item, branch, 1.0, 0, ev, linkIDs); err != nil {
 				return err
 			}
 		}
@@ -686,12 +730,12 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 
 	// addHits folds one lexical recall page into the candidate set.
 	addHits := func(page memory.SearchPage) error {
-		for _, hit := range page.Hits {
+		for i, hit := range page.Hits {
 			item, evidence, err := itemFromHit(ctx, store, hit)
 			if err != nil {
 				return err
 			}
-			added, _, err := addItem(item, SourceLexical, hit.Score, evidence, nil)
+			added, _, err := addItem(item, SourceLexical, hit.Score, i+1, evidence, nil)
 			if err != nil {
 				return err
 			}
@@ -830,7 +874,7 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 				}
 				pkg.Trace.Semantic.Query = query
 				pkg.Trace.Semantic.Indexed = len(hits)
-				for _, hit := range hits {
+				for i, hit := range hits {
 					detail, err := store.GetItem(ctx, hit.ArtifactID, true)
 					if errors.Is(err, memory.ErrNotFound) {
 						continue // orphan index row
@@ -861,7 +905,7 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 					} else if ambient {
 						continue
 					}
-					accepted, reason, err := addItem(item, SourceSemantic, hit.Score, evidence, nil)
+					accepted, reason, err := addItem(item, SourceSemantic, hit.Score, i+1, evidence, nil)
 					if err != nil {
 						return Package{}, err
 					}
@@ -970,6 +1014,10 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 				return Package{}, err
 			}
 		}
+	}
+
+	if fusion == "rrf" {
+		candidates.applyRRF()
 	}
 
 	// Recency bonus. Only applied when the caller hands in a clock, so the
@@ -1481,7 +1529,7 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 			}
 		}
 	}
-	pkg.Ranking = rankingFor(items, candidates)
+	pkg.Ranking = rankingFor(items, candidates, fusion == "rrf")
 	pkg.DegradeReason = strings.Join(degradeReasons, "; ")
 	if err := ctx.Err(); err != nil {
 		return Package{}, err
@@ -1513,17 +1561,17 @@ func safeErrorDetail(err error) string {
 // rankingFor reports the retrieval provenance of every returned item, in item
 // order. Items that somehow lost their candidate entry still carry an identity
 // entry so ranking[i] always describes items[i].
-func rankingFor(items []memory.Item, candidates *candidateSet) []ItemRanking {
+func rankingFor(items []memory.Item, candidates *candidateSet, rrf bool) []ItemRanking {
 	byKey := make(map[string]ItemRanking, len(candidates.order))
 	for _, cand := range candidates.order {
-		byKey[candidateKey(cand.item)] = ItemRanking{
-			ItemID:   cand.item.ID,
-			Kind:     cand.item.Kind,
-			Sources:  sortedSources(cand.sources),
-			Score:    cand.score,
-			Branches: cand.sources,
-			LinkIDs:  append([]string(nil), cand.linkIDs...),
+		ranking := ItemRanking{
+			ItemID: cand.item.ID, Kind: cand.item.Kind, Sources: sortedSources(cand.sources),
+			Score: cand.score, Branches: cand.sources, LinkIDs: append([]string(nil), cand.linkIDs...),
 		}
+		if rrf {
+			ranking.Ranks = cand.ranks
+		}
+		byKey[candidateKey(cand.item)] = ranking
 	}
 	out := make([]ItemRanking, 0, len(items))
 	for _, item := range items {
@@ -1705,7 +1753,7 @@ func newCandidateSet() *candidateSet {
 
 func candidateKey(item memory.Item) string { return item.Kind + "\x00" + item.ID }
 
-func (c *candidateSet) add(item memory.Item, branch string, raw float64, evidence []string, linkIDs []string) {
+func (c *candidateSet) add(item memory.Item, branch string, raw float64, rank int, evidence []string, linkIDs []string) {
 	key := candidateKey(item)
 	if idx, ok := c.index[key]; ok {
 		cand := c.order[idx]
@@ -1715,6 +1763,14 @@ func (c *candidateSet) add(item memory.Item, branch string, raw float64, evidenc
 		if raw > cand.sources[branch] {
 			cand.sources[branch] = raw
 		}
+		if rank > 0 && (branch == SourceLexical || branch == SourceSemantic) {
+			if cand.ranks == nil {
+				cand.ranks = map[string]int{}
+			}
+			if old := cand.ranks[branch]; old == 0 || rank < old {
+				cand.ranks[branch] = rank
+			}
+		}
 		cand.score = fusedScore(cand.sources)
 		if len(cand.evidence) == 0 && len(evidence) > 0 {
 			cand.evidence = evidence
@@ -1723,14 +1779,21 @@ func (c *candidateSet) add(item memory.Item, branch string, raw float64, evidenc
 		return
 	}
 	sources := map[string]float64{branch: raw}
+	var ranks map[string]int
+	if rank > 0 && (branch == SourceLexical || branch == SourceSemantic) {
+		ranks = map[string]int{branch: rank}
+	}
 	c.index[key] = len(c.order)
 	c.order = append(c.order, &candidate{
-		item:     item,
-		score:    fusedScore(sources),
-		evidence: evidence,
-		sources:  sources,
-		linkIDs:  mergeSortedUnique(nil, linkIDs),
+		item: item, score: fusedScore(sources), evidence: evidence, sources: sources, ranks: ranks,
+		linkIDs: mergeSortedUnique(nil, linkIDs),
 	})
+}
+
+func (c *candidateSet) applyRRF() {
+	for _, cand := range c.order {
+		cand.score = rrfScore(cand)
+	}
 }
 
 // mergeSortedUnique unions two sorted, deduplicated string slices.

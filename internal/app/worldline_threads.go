@@ -39,23 +39,23 @@ type WorldlineThread struct {
 }
 
 type WorldlineThreadEntry struct {
-	ID                 string                       `json:"id"`
-	ClaimID            string                       `json:"claim_id"`
-	Version            string                       `json:"version"`
-	Summary            string                       `json:"summary"`
-	Relation           string                       `json:"relation"`
-	RelationReason     string                       `json:"relation_reason"`
-	MentionedAt        *time.Time                   `json:"mentioned_at,omitempty"`
-	TimeKnown          bool                         `json:"time_known"`
-	Status             string                       `json:"status"`
-	Category           string                       `json:"category"`
-	MacroTopicID       string                       `json:"macro_topic_id"`
-	LaneID             string                       `json:"lane_id"`
-	ConversationIDs    []string                     `json:"conversation_ids"`
-	Evidence           []WorldlineEvidence          `json:"evidence"`
-	Claim              WorldlineClaim               `json:"claim"`
-	SemanticSuggestion *WorldlineSemanticSuggestion `json:"semantic_suggestion,omitempty"`
-	SubjectKey         string                       `json:"-"`
+	ID                  string                         `json:"id"`
+	ClaimID             string                         `json:"claim_id"`
+	Version             string                         `json:"version"`
+	Summary             string                         `json:"summary"`
+	Relation            string                         `json:"relation"`
+	RelationReason      string                         `json:"relation_reason"`
+	MentionedAt         *time.Time                     `json:"mentioned_at,omitempty"`
+	TimeKnown           bool                           `json:"time_known"`
+	Status              string                         `json:"status"`
+	Category            string                         `json:"category"`
+	MacroTopicID        string                         `json:"macro_topic_id"`
+	LaneID              string                         `json:"lane_id"`
+	ConversationIDs     []string                       `json:"conversation_ids"`
+	Evidence            []WorldlineEvidence            `json:"evidence"`
+	Claim               WorldlineClaim                 `json:"claim"`
+	SemanticSuggestions []*WorldlineSemanticSuggestion `json:"semantic_suggestions,omitempty"`
+	SubjectKey          string                         `json:"-"`
 }
 
 type WorldlineThreadDetail struct {
@@ -650,8 +650,10 @@ func filterThreadBuilds(input []threadBuild, q WorldlineQuery) []threadBuild {
 		b.thread.UnknownEntryCount = len(b.unknown)
 		b.thread.SemanticReviewCount = 0
 		for _, entry := range append(append([]WorldlineThreadEntry{}, b.entries...), b.unknown...) {
-			if entry.SemanticSuggestion != nil && entry.SemanticSuggestion.RequiresReview {
-				b.thread.SemanticReviewCount++
+			for _, suggestion := range entry.SemanticSuggestions {
+				if suggestion.RequiresReview {
+					b.thread.SemanticReviewCount++
+				}
 			}
 		}
 		b.conversations = map[string]bool{}

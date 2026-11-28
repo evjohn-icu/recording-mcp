@@ -124,3 +124,5 @@ bin/context-embed --db data/context-memory.db --provider openai \
 MCP server 新增标志：`--semantic-provider`（`off|hash|openai`，默认 `hash`）、`--semantic-dims`（默认 256）、`--semantic-endpoint`、`--semantic-model`、`--semantic-key-env`、`--semantic-input-type`。`off` 时语义检索器为 nil，`build_context` 与 `get_current_context` 的查询路径退化为仅字面。
 
 `--semantic-input-type` 默认关闭。开启后 OpenAI 兼容请求会携带 `input_type`（文档/查询角色），内置 Qwen3-Embedding 服务据此给 query 加检索指令；严格 OpenAI 兼容端点可能拒绝未知字段，因此仅在使用本地服务时开启。`local-start.sh` 在 `EMBED_PROVIDER=local` 时自动启用 worker 的 `--embed-input-type` 与 web 的 `--semantic-input-type`。
+
+`build_context` 的显式 `fusion=rrf` 实验仅用于 v2 非空 query，拒绝 `now` 和 `topic_ids`。它按直接 lexical/semantic 后端原始排名计算 `1/(60+lexical_rank)+0.8/(60+semantic_rank)`，不融合导航/confirmed-link 的原始分数；只有扩展来源的条目保留原分数及排序层次。省略或 `raw` 保持既有响应。完整约束与校准诊断见 [检索 v2](retrieval-quality-v2.md)。

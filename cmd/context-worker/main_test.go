@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"recordingmcp/internal/consolidate"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
 	"testing"
+	"time"
 )
 
 func TestValidateRealMode(t *testing.T) {
@@ -52,7 +54,7 @@ func TestValidateRealMode(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateRealMode(tc.executor, tc.generator, tc.allowSynthetic)
+			err := validateRealMode(tc.executor, tc.generator, "off", tc.allowSynthetic)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("validateRealMode(%q, %q, %v) = %v, want nil", tc.executor, tc.generator, tc.allowSynthetic, err)
@@ -63,6 +65,67 @@ func TestValidateRealMode(t *testing.T) {
 				t.Fatalf("validateRealMode(%q, %q, %v) = %v, want %q", tc.executor, tc.generator, tc.allowSynthetic, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestValidateRealModeConsolidateSynthetic(t *testing.T) {
+	err := validateRealMode("pipeline", "off", "synthetic", false)
+	if err == nil || err.Error() != "--consolidate-generator synthetic produces placeholder consolidation summaries; pass --allow-synthetic for demos and tests only" {
+		t.Fatalf("consolidate synthetic guard = %v", err)
+	}
+	if err := validateRealMode("pipeline", "off", "synthetic", true); err != nil {
+		t.Fatalf("consolidate synthetic with flag = %v", err)
+	}
+	if err := validateRealMode("pipeline", "off", "openai", false); err != nil {
+		t.Fatalf("openai consolidation needs no flag: %v", err)
+	}
+}
+
+func TestBuildConsolidateGeneratorSelection(t *testing.T) {
+	t.Setenv("CONSOLIDATE_API_KEY", "secret-key")
+	gen, err := buildConsolidateGenerator("off", "http://localhost", "m", "CONSOLIDATE_API_KEY", time.Second)
+	if err != nil || gen != nil {
+		t.Fatalf("off generator = %v, %v", gen, err)
+	}
+	gen, err = buildConsolidateGenerator("", "", "", "", 0)
+	if err != nil || gen != nil {
+		t.Fatalf("empty generator name = %v, %v", gen, err)
+	}
+	if _, err = buildConsolidateGenerator("synthetic", "", "", "", 0); err != nil {
+		t.Fatalf("synthetic generator: %v", err)
+	}
+	if _, err = buildConsolidateGenerator("openai", "", "m", "", 0); err == nil || err.Error() != "--consolidate-url is required for the openai consolidation generator" {
+		t.Fatalf("missing endpoint error = %v", err)
+	}
+	if _, err = buildConsolidateGenerator("turbo", "", "", "", 0); err == nil {
+		t.Fatal("unknown consolidation generator accepted")
+	}
+	openai, err := buildConsolidateGenerator("openai", "http://localhost:8080", "consolidate-m", "CONSOLIDATE_API_KEY", 7*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, ok := openai.(*consolidate.OpenAICompat)
+	if !ok {
+		t.Fatalf("openai selection built %T", openai)
+	}
+	if cfg.Config.Endpoint != "http://localhost:8080" || cfg.Config.Model != "consolidate-m" || cfg.Config.APIKey != "secret-key" || cfg.Config.HTTPClient.Timeout != 7*time.Second {
+		t.Fatalf("openai config = %+v", cfg.Config)
+	}
+}
+
+// TestConsolidateAutoScanGatedOnGenerator pins the off-path: a worker without
+// a configured consolidation generator never runs the auto sweep, so off can
+// never enqueue auto-maintained consolidations; the sweep also requires the
+// stage to be registered on the claim set.
+func TestConsolidateAutoScanGatedOnGenerator(t *testing.T) {
+	if consolidateAutoScanEnabled(nil, []string{"extract", "consolidate"}) {
+		t.Fatal("off generator must never run the auto scan")
+	}
+	if consolidateAutoScanEnabled(consolidate.Synthetic{}, []string{"extract"}) {
+		t.Fatal("stageless worker must never run the auto scan")
+	}
+	if !consolidateAutoScanEnabled(consolidate.Synthetic{}, []string{"extract", "consolidate"}) {
+		t.Fatal("configured generator with the stage must run the auto scan")
 	}
 }
 

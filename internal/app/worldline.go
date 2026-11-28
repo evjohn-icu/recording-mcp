@@ -17,6 +17,7 @@ import (
 	"recordingmcp/internal/decision"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/plane"
+	"recordingmcp/internal/semantic"
 )
 
 // WorldlineService builds a deterministic, source-backed projection. It never
@@ -25,6 +26,7 @@ import (
 type WorldlineService struct {
 	Time           *TimeService
 	DecisionEngine decision.Engine
+	Semantic       semantic.SemanticRetriever
 	mu             sync.Mutex
 }
 
@@ -1367,6 +1369,8 @@ func (s *WorldlineService) Generate(ctx context.Context, scope, requestID string
 	}
 	now := time.Now().UTC()
 	structured := map[string]any{"scope": scope, "origin": "worldline", "job_id": jobID, "status": "complete", "version": version, "semantic_status": semantic.Status, "semantic_candidate_pair_count": semantic.CandidatePairCount, "semantic_pair_count": semantic.PairCount, "semantic_suggestion_count": semantic.SuggestionCount, "semantic_truncated": semantic.Truncated}
+	structured["semantic_candidate_status"] = semantic.CandidateStatus
+	structured["semantic_supplemental_pair_count"] = semantic.SupplementalPairCount
 	if semantic.Model != "" {
 		structured["semantic_model"] = semantic.Model
 	}
@@ -1377,7 +1381,9 @@ func (s *WorldlineService) Generate(ctx context.Context, scope, requestID string
 	if _, err := s.Time.Events.Ingest(ctx, []plane.Event{event}); err != nil {
 		return nil, err
 	}
-	return map[string]any{"job_id": jobID, "status": "complete", "version": version, "semantic_status": semantic.Status, "semantic_candidate_pair_count": semantic.CandidatePairCount, "semantic_pair_count": semantic.PairCount, "semantic_suggestion_count": semantic.SuggestionCount, "semantic_truncated": semantic.Truncated, "semantic_model": semantic.Model, "semantic_weights_version": semantic.WeightsVersion}, nil
+	structured["semantic_model"] = semantic.Model
+	structured["semantic_weights_version"] = semantic.WeightsVersion
+	return structured, nil
 }
 
 func filterWorldline(topics []WorldlineTopic, q WorldlineQuery) []WorldlineTopic {

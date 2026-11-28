@@ -8,6 +8,10 @@ MCP `build_context` 接受 `retrieval_version`（`v1`/`v2`/`v3`，默认 `v1`，
 
 `context-memory` 和 `context-web` 用 `--decision-url` / `--decision-model` 配置重排，用 `--sufficiency-url` / `--sufficiency-model` 配置证据判断。两类端点使用 Decision `system_one` 协议。显式 `v2` 请求在配置充分性评估后会附加并返回最终预算内的来源证据。`v3` 请求按同一预算附加证据，并在预算前用有界候选及其证据进行准入。最终充分性评估只使用包内证据。 [检索 v3 配置](#检索-v3证据准入实验)
 
+`fusion` 省略或 `raw` 保持默认融合。显式 `rrf` 仅支持 `retrieval_version=v2`、非空 query、无 `now`、无 `topic_ids`；topic 分页的 rank 不能组成全局有序列表，因此拒绝按 topic 查询。直接候选按 `1/(60+lexical_rank)+0.8/(60+semantic_rank)` 融合，缺失分支贡献 0；过滤不压缩后续原始排名，同一来源重复命中取最小 rank。导航和 confirmed-link 扩展不参与此公式，完整查询命中 tier、证据去重和预算继续生效。实验响应新增 `trace.fusion=rrf` 与 `ranking[].retrieval_ranks`，`retrieval_branches` 仍记录原始分数；raw 响应不增加这两个字段。Web 搜索当前没有 fusion 开关。
+
+`context-eval --fusion raw|rrf` 仅作用于 retrieval pass，classic pass 保持原行为。质量脚本的 `--fusion` 默认省略，校准有效默认 raw；v1 基线始终 raw，v2 manifest、配置哈希和 `selected.fusion` 固定实验值。holdout 先从 lock 恢复 fusion，再计算配置哈希；显式冲突或旧 lock 缺 fusion 时拒绝，要求重新校准。v3 拒绝 rrf，省略/raw 保持原配置与锁行为。
+
 ## 检索行为
 
 v2 lexical 使用中文双字 gram、英文和数字 token 的 BM25（k1=1.2、b=.75），支持中文单字查询，并为精确短语命中加分。它在合格语料上评分后选取候选，不再要求整句出现在原文中。不含专为评测编写的同义词字典，因此不保证召回没有词面重合的同义表达。
@@ -53,6 +57,8 @@ python3 scripts/run-retrieval-quality-v2.py \
 首批 `quality-v2` 因语义质量与classic隔离问题被否决，保留冻结文件与[诊断记录](evals/retrieval-quality-v2-rejected/REJECTED.md)，不可作为发布holdout。R2的语义审查记录随夹具保存；R3仅修复正整数turn索引并通过真实导入预检；哈希和结构校验不能替代人工核对金标。最终执行记录与限制见 [验证报告](retrieval-quality-v2-validation.md)。
 
 启用充分性模型时，v2端到端延迟包含新增判断阶段，v1迁移基线没有该阶段；1.5倍门槛因此是保守的总成本约束，并非相同模型调用次数的纯检索微基准。报告同时列出实际调用次数。
+
+2026-11-28 离线融合诊断实际执行 `go build -o /tmp/context-eval-rrf ./cmd/context-eval`，随后分别执行 `python3 scripts/run-retrieval-quality-v2.py --binary /tmp/context-eval-rrf --corpus fixtures/eval/quality-v2-r3/corpus.json --retrieval fixtures/eval/quality-v2-r3/retrieval.json --out /tmp/rrf-raw --phase calibrate` 与相同命令的 `--out /tmp/rrf-candidate --fusion rrf`。两次退出 0；未配置 reranker/assessor；`test_touched=false`、`selected_calibration_candidate=null`，没有 selection lock。hash hybrid 校准 raw 的 Recall@5/MRR@10 为 0.9125/0.775，rrf 为 0.8625/0.6697916667；lexical 两组均为 0.9125/0.775，负例误召回率均为 0.95。该诊断未通过既有质量门槛，不表示真实中文语义质量；默认继续 raw。
 
 ## 检索 v3（证据准入，实验）
 

@@ -224,3 +224,105 @@ M	web/src/pages/DetailPage.tsx
 独立审查发现 Pi API 模式未过滤；先增加 `TestBriefPolisherPiRejectsUnsupportedProtocol` 观察 FAIL，再拒绝非兼容 API 模式（包含模型级覆盖），普通/race/vet 与启动脚本 4 项测试复测 PASS。现有已实测的 Responses gateway 仍经 chat-completions 路径调用，未宣称实现 Responses wire。
 
 协议校验补强后的最终真实模型浏览器复测同样 7/7 PASS，退出 0；最终产物 `/tmp/recording-brief-live-8zx9d_ei/`，报告已同步到 `docs/evals/brief-polish-live.json`。
+
+## 跨会话归纳实施验证
+
+本次只使用临时 SQLite、合成转写、合成 generator 与 loopback 假模型；未访问真实资料库或录音，未调用外部模型。测试在实现过程中分批补充，不能据此声称全部测试都先于实现。运行过程发现迁移重复应用缺少 `IF NOT EXISTS`、默认预算规范化错误和抑制测试夹具缺少标题，均修正后验证。
+
+| 实际命令或场景 | 结果 |
+| --- | --- |
+| `go test -count=1 ./internal/consolidate ./internal/contextbrief ./internal/migrations ./internal/generate ./internal/memory -timeout 180s` | PASS：153 项，含生成期间来源变化/删除/租约失效、坏引用、空结果、关联原地改写、同会话精确遗忘、自动扫描公平性、v25 升级与退休屏障 |
+| `go test -count=1 ./internal/process ./internal/app ./cmd/context-worker` | PASS：207 项，含归纳心跳往返、能力上报和 off 自动入队门控 |
+| `make spec-validate` | PASS：17 项结构校验、297 个场景映射；保留 `CE04-A3-07`、`CE04-C3-07`、`workflow.no-tdd-inference` 的既有 pending；CLI 仍报告部分 requirement 过长警告 |
+| 临时程序执行真实 `bin/context-worker --db <新建临时库> --stages consolidate --consolidate-generator synthetic --allow-synthetic --embed-provider off --once` | PASS：Create → Enqueue → 实际 worker → ready/proposed；修改来源后 Current 返回 stale 且无旧正文。初轮暴露日志把 `worker.ErrFinalized` 误记 failed，修正后再次执行显示 done；临时程序已删除 |
+| `go test -count=1 ./internal/web ./cmd/context-web ./cmd/context-memory -timeout 180s` | Web、context-web 和 context-memory 首轮发现 4 个清单/夹具问题；修正后 `go test -count=1 ./cmd/context-memory` 35 项通过，Web 套件与 MCP 入口通过最终浏览器和专项验证 |
+| `go test -count=1 ./cmd/context-memory` | PASS：35 项，含真实 stdio、列表无正文、按 ID 现场失效复核、nil 服务拒绝与 20/100 条列表预算 |
+| `make build` | PASS：全部 Go 程序构建完成 |
+| `npm --prefix web run typecheck && make web` | PASS：TypeScript、npm ci、Vite 正式构建 |
+| `npm --prefix web run typecheck && npm --prefix web run build && python3 scripts/run-local-browser-tests.py --skip-build --browser /usr/bin/google-chrome` | PASS：现有合成 Profile 套件全部通过；新增跨会话归纳套件 13 项通过、页面错误 0，覆盖注册、同意门控、实际 worker 生成 proposed、来源核对、来源编辑后 stale 隐藏、自动维护重算、并发版本冲突和刷新采纳 |
+
+最终浏览器产物保留在 `/tmp/recording-browser-7ia13_i6/`，归纳套件报告为 `/tmp/recording-browser-7ia13_i6/consolidation-suite/consolidation-synthetic-browser.json`；全部数据为一次性合成 Profile。
+
+真实 worker 合成报告保留在 `/tmp/recording-consolidation-cli-1731351673/cli-smoke.json`，不包含真实用户资料。`TestConsolidationCleanupRequiresProcessCapability` 使用未注册函数的独立 `sqlite.Driver` 验证旧写路径 fail-closed：Commit/Resume/CompleteForget、BeginRetirement、Purge（含空匹配 DELETE）和 Suppress 均拒绝；失败事务回滚，当前连接仍可执行清理。此验证没有假设新 `migrations.Apply` 能约束旧二进制。
+
+### 聚合审查修正验证
+
+复核延迟反馈后，修正仍存在的详情响应竞态、列表失败空状态、自动维护同意复用、MCP 单项包装、来源说明转义和队列取消重排问题；已经完成的迁移/遗忘屏障及旧浏览器问题没有重复修改。
+
+- `go test -count=1 ./internal/consolidate ./internal/memory ./internal/web ./cmd/context-memory -timeout 180s`：PASS，188 项。新增回归覆盖等价请求别名与完成状态、不同快照不共享活动任务、版本变化取消后的同来源重排、删除重建不复用旧任务、已完成 attempt 的敏感载荷清理、恶意换行/伪 header 来源说明的编码往返。
+- `npm --prefix web run typecheck && npm --prefix web run build`：PASS。
+- `go build -o bin/context-worker ./cmd/context-worker` 与 `go build -o bin/context-web ./cmd/context-web`：PASS。
+- 独立 `scripts/consolidation-synthetic-browser.py`：PASS，16 项，页面错误 0。新增检查自动维护同意重置、列表 HTTP 500 不显示空列表、延迟 A 的真实详情响应后切换 B 仍保持 B；使用两个临时合成注册，并对列表故障和响应延迟作受控注入。真实生成、来源编辑失效、自动重算和双会话版本冲突仍通过。
+
+本轮报告：`/tmp/consolidation-review.Ib7Skf/consolidation-suite/consolidation-synthetic-browser.json`。未重复执行已通过的完整浏览器 runner 或仓库全量测试；本轮未访问真实用户数据或外部模型。
+
+### 自动维护关闭与扫描交错
+
+自动扫描改走专用入队路径：入队写事务重读开关与版本，并重建/比较扫描时的快照和来源指纹；失配时返回未入队，不写 processing_jobs、consolidation_requests 或 last_job/fingerprint。手动请求沿用原入口。
+
+`TestAutoEnqueueRechecksScanSelection` 确定性交错扫描读取与用户修改：先保存选中的注册与快照，再关闭自动维护（或关闭后重新开启、修改来源），然后调用扫描使用的自动入队路径，断言任务/请求行均为 0 且入队状态未改变；关闭后显式手动请求仍能入队。无测试专用生产 hook。
+
+实际执行 `go test -race -count=1 ./internal/consolidate -timeout 120s`：PASS，34 项。只使用临时合成数据库；本轮无前端变更，未重复浏览器或全仓检查。
+
+## 真实来源小规模试用（2026-11-28）
+
+### 数据口径
+
+- 对象为一个真实主 Profile（原 schema17）：47 会话、47 录音、7233 轮次、6176 notes，原始 embedding 为 0。历史库 schema12 计数相同、未合并，本轮只在主 Profile 口径下运行，不能据此宣称全部历史库已同等评测。
+- 原库以 SQLite `mode=ro`/`query_only` 只读检查，再 backup 到权限 0700 的临时目录；升级到 v26、全部归纳与读取都在该临时副本上完成。未读取音频，未在原库运行迁移或 context-eval。
+- 全部场景结束后再次核对，主来源库主文件 SHA-256 与测试前一致，schema 仍为 17，embedding 仍为 0；来源修改场景只改临时副本。
+- 生成使用既有用户配置的真实模型端点（非 synthetic generator），只发送封闭选中条目，不发送音频或整库内容。本文档只写匿名聚合结果，不含用户正文、标识、问题或私有路径。
+
+### 显式范围与预算
+
+三组显式注册范围均使用预算 MaxItems=24、MaxEvidence=48、MaxBytes=32768，最终 status 均为 ready：
+
+| 范围 | 注册范围 | eligible turns | selected turns | selected notes | entries | 入模证据会话 | truncated | 生成条数 | 耗时 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 94 个 topic IDs | 44 | 21 | 0 | 21 | 4 | true（omitted turns 23、omitted notes 558） | 3 | 15.13s |
+| B | 5 个 topic IDs | 10 | 10 | 5 | 15 | 3 | false | 1 | 11.10s |
+| C | 2 个 conversation IDs | 1418 | 24 | 0 | 24 | 2 | true（omitted turns 1394） | 0 | 10.01s |
+
+- 范围 C 返回 0 条摘要：模型未给出空结果原因。这只能记录为该预算下此范围的一次空返回，不能当成"全量来源无可总结内容"的证明。
+- 语料背景（聚合口径）：全库共 36 个有转写会话，其中 7 个尚无 notes；distinct note summaries 6010；7233 条原始转写中 2562 条少于 8 字、中位 12 字。短片段与上下文不足处不做推断，不猜测说话者身份。
+
+### 结构核验与已知缺陷
+
+- 4 条非空摘要的全部引用条目都在各自封闭选中集合内，分别跨 3、2、2、3 个不同会话，assertion_state 均为 proposed。这是结构核验，不证明语义全部准确。
+- 主代理逐条对照正文与引用，发现范围 A 其中 1 条存在措辞补全与引用漏项：摘要提及的某连接方式未完整落入该条选中的引用中，该条不可称全部准确。其余 3 条未见同类缺陷。
+
+### 真实来源检索对照
+
+固定 SHA256 种子按会话选取当前非 ambient speech turn（长度 80–500 字符且 ≥40 汉字，18 片段/18 会话）。模型生成问题因引用校验失败整批作废、未进入计分；随后按原片段逐条核对编写 17 个自然问句，剔除 1 个纯数数片段。问题由助手根据来源编写，不是用户人工金标，也没有负相关性标注；指标为 target-source hit@k，不是正式相关性 recall。未按结果调整参数。
+
+调用现有 `contextbuild.Build`，所有配置使用 `retrieval_version=v2`、MaxItems=12、MaxBytes=65536、IncludeRawEvidence=true，无话题范围或 recency。hash 与 Qwen 各有完整 13409 项索引（7233 turns + 6176 notes）。真实 embedding 为本地 Qwen3-Embedding-0.6B，revision `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`，1024 维、float16、max_length=512、query/document 角色指令开启；不向外部发送整库做 embedding。
+
+| 配置 | 目标来源 hit@1 | 目标来源 hit@5 | 目标来源 hit@12 |
+| --- | --- | --- | --- |
+| lexical / raw | 10/17 | 13/17 | 13/17 |
+| hash / raw | 9/17 | 13/17 | 13/17 |
+| hash / RRF | 3/17 | 7/17 | 12/17 |
+| Qwen / raw | 10/17 | 13/17 | 13/17 |
+| Qwen / RRF | 13/17 | 16/17 | 16/17 |
+
+85 次构建均完成。此次未配置 decision reranker 和 evidence assessor，全部明确返回 `degraded=true`，原因均为 `decision rerank not configured; deterministic assembly; evidence assessor not configured`；这是相同下游条件下的召回/融合对照，不是完整 v2 模型链路验收。Qwen 两种融合的 17 次结果都携带 semantic 来源。执行顺序和 embedding 缓存未控制，不据单次时延作性能结论。
+
+Qwen+RRF 将 3 个 raw 前 12 条未命中的目标带到第 3、2、1 位；剩余一问虽未返回指定目标片段，但召回了同会话内容相近的建议，仍需相关性复核。小样本支持这一配置的探索价值；hash+RRF 明显退化，不能外推为所有 provider 的收益，默认 raw 与 v1+hash 保持不变。
+
+### 共享候选补召回
+
+两个真实会话分别调用现有 `pipeline.BuildCuratorInput`，比较不配置语义与完整 Qwen 索引；未调用模型确认或写入关联裁决。
+
+| 样本 | 词法候选话题 | 加语义后候选话题 | 新进入/被替换话题 | 词法证据 | 加语义后证据 | 加语义后 truncated |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 60 | 60 | 19/19 | 87 | 93 | true |
+| 2 | 60 | 60 | 18/18 | 93 | 120 | true |
+
+两次 semantic_status 均为 ready。抽样能找到有用的跨会话候选，也能看到无关叙述进入候选、部分原有相关候选被挤出；固定预算下不是单纯增加相关条目。未建立相关性金标，不报告候选 precision/recall；本轮没有用真实决策模型验收世界线建议裁决质量。
+
+### 来源失效与实际执行范围
+
+在副本中修改一条已被真实归纳引用的原始 turn，现有 `consolidate.Current` 返回 `stale=true` 且 `result=nil`，旧正文被隐藏。临时 Go 入口实际调用 `Create → Enqueue → process.Claim → Handler.Execute → Current`，三组真实模型任务完成；检索 85 次、候选 4 次、来源修改失效场景均完成。入口源码已删除，原话、问题、引用和数据库副本均不进入仓库；本文是一次探索性观察记录，不是冻结的可重复发布门禁。
+
+本轮实际执行 `make spec-validate`：17 项通过、0 失败；297 个场景的映射结构有效，3 项明确保留为待执行自动检查，映射不证明覆盖充分或测试先后。README 的 32 个本地文档链接及锚点检查通过。本轮未重复此前已记录的 Go 全套、Web 构建或浏览器检查。
+

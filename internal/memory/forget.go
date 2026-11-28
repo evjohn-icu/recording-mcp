@@ -330,6 +330,11 @@ func forgetStateHash(ctx context.Context, q queryer, conversationID string) (str
 		{"attachments", `SELECT * FROM source_attachments WHERE conversation_id=? ORDER BY id`},
 		{"notes", `SELECT * FROM notes WHERE conversation_id=? ORDER BY id`},
 		{"highlights", `SELECT * FROM memory_highlights WHERE conversation_id=? ORDER BY id`},
+		{"consolidations", `SELECT c.id,c.request_json,c.version,c.auto_maintain,c.result_snapshot_id,c.result_json,c.result_fingerprint,c.model,c.last_enqueued_fingerprint,c.last_job_id FROM consolidations c WHERE ` + consolidationConversationScope + ` ORDER BY c.id`},
+		{"consolidation_sources", `SELECT cs.* FROM consolidation_sources cs JOIN consolidations c ON c.id=cs.registration_id WHERE ` + consolidationConversationScope + ` ORDER BY cs.registration_id,cs.kind,cs.source_id`},
+		{"consolidation_requests", `SELECT cr.* FROM consolidation_requests cr JOIN consolidations c ON c.id=cr.registration_id WHERE ` + consolidationConversationScope + ` ORDER BY cr.registration_id,cr.request_id`},
+		{"consolidation_jobs", `SELECT j.id,j.payload_json FROM processing_jobs j JOIN consolidation_requests cr ON cr.job_id=j.id JOIN consolidations c ON c.id=cr.registration_id WHERE ` + consolidationConversationScope + ` ORDER BY j.id`},
+		{"consolidation_attempts", `SELECT a.id,a.error_json,a.result_ref,a.usage_json FROM processing_attempts a JOIN consolidation_requests cr ON cr.job_id=a.job_id JOIN consolidations c ON c.id=cr.registration_id WHERE ` + consolidationConversationScope + ` ORDER BY a.id`},
 		{"highlight_requests", `SELECT request_id,conversation_id,recording_id,anchor_kind,start_ms,end_ms,turn_id,payload_sha256,highlight_id,status,created_at_ms FROM memory_highlight_requests WHERE conversation_id=? ORDER BY request_id`},
 		{"note_evidence", `SELECT ne.* FROM note_evidence ne JOIN notes n ON n.id=ne.note_id WHERE n.conversation_id=? ORDER BY ne.note_id,ne.turn_id`},
 		{"history", `SELECT * FROM annotation_history WHERE conversation_id=? ORDER BY annotation_version`},
@@ -984,6 +989,11 @@ func (s *Store) redactForgetDatabase(ctx context.Context, tombstoneID string) er
 	if err != nil {
 		return err
 	}
+	consolidationJobIDs, err := invalidateConsolidationsForSources(ctx, tx, turnIDs, noteIDs, time.Now())
+	if err != nil {
+		return err
+	}
+	jobIDs = append(jobIDs, consolidationJobIDs...)
 	// Add jobs for attachments even when a legacy snapshot has no conversation ID.
 	for _, aid := range attachmentIDs {
 		more, e := idsFromQuery(ctx, tx, `SELECT id FROM processing_jobs WHERE input_snapshot_id=?`, aid)
@@ -1838,6 +1848,16 @@ func (s *Store) suppressNote(ctx context.Context, conversationID, noteID, expect
 		if _, err = tx.ExecContext(ctx, `UPDATE annotation_history SET summary='',annotations_json=? WHERE conversation_id=? AND annotation_version=?`, h.raw, conversationID, h.version); err != nil {
 			return err
 		}
+	}
+	consolidationJobIDs, err := invalidateConsolidationsForSources(ctx, tx, nil, []string{noteID}, time.Now())
+	if err != nil {
+		return err
+	}
+	if err = scrubAttempts(ctx, tx, consolidationJobIDs); err != nil {
+		return err
+	}
+	if err = scrubJobs(ctx, tx, consolidationJobIDs); err != nil {
+		return err
 	}
 	for _, table := range []string{"note_evidence"} {
 		if err = deleteIDs(ctx, tx, table, "note_id", []string{noteID}); err != nil {

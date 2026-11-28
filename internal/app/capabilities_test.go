@@ -68,6 +68,74 @@ func TestCapabilitiesReportsInitFailureWithoutWorker(t *testing.T) {
 	}
 }
 
+// TestCapabilitiesUsesConsolidateHeartbeat pins that consolidation is only
+// advertised when a live worker reports both a configured consolidate
+// generator and the consolidate stage: a candidate generator heartbeat alone
+// must not make the UI queue consolidation work nothing can run.
+func TestCapabilitiesUsesConsolidateHeartbeat(t *testing.T) {
+	svc, store := heartbeatEnv(t)
+	now := time.Now()
+	// Candidate generator enabled, but no consolidation generator or stage.
+	if err := process.WriteHeartbeat(context.Background(), store.DB(), process.Heartbeat{
+		WorkerID: "w-gen", PID: 9, Stages: []string{"extract", "publish"},
+		GeneratorEnabled: true, ConsolidateEnabled: false, ConsolidateAvailable: false,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	caps, err := svc.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caps.Consolidations.Available || caps.Consolidations.Reason != "no_consolidate_worker" {
+		t.Fatalf("consolidation = %+v, want unavailable with no_consolidate_worker", caps.Consolidations)
+	}
+
+	// Generator enabled but the stage is not claimed: still unavailable.
+	if err := process.WriteHeartbeat(context.Background(), store.DB(), process.Heartbeat{
+		WorkerID: "w-gen", PID: 9, Stages: []string{"extract", "publish"},
+		GeneratorEnabled: true, ConsolidateEnabled: true, ConsolidateAvailable: false,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	caps, err = svc.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caps.Consolidations.Available || caps.Consolidations.Reason != "no_consolidate_worker" {
+		t.Fatalf("consolidation = %+v, want unavailable without the consolidate stage", caps.Consolidations)
+	}
+
+	// A live worker with the stage and generator reports availability.
+	if err := process.WriteHeartbeat(context.Background(), store.DB(), process.Heartbeat{
+		WorkerID: "w-consolidate", PID: 10, Stages: []string{"extract", "consolidate"},
+		ConsolidateEnabled: true, ConsolidateAvailable: true,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	caps, err = svc.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !caps.Consolidations.Available || caps.Consolidations.Reason != "" {
+		t.Fatalf("consolidation = %+v, want available without a reason", caps.Consolidations)
+	}
+
+	// A stale heartbeat no longer counts as a capable worker.
+	if err := process.WriteHeartbeat(context.Background(), store.DB(), process.Heartbeat{
+		WorkerID: "w-consolidate", PID: 10, Stages: []string{"extract", "consolidate"},
+		ConsolidateEnabled: true, ConsolidateAvailable: true,
+	}, now.Add(-2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	caps, err = svc.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caps.Consolidations.Available || caps.Consolidations.Reason != "no_consolidate_worker" {
+		t.Fatalf("stale consolidate worker = %+v, want no_consolidate_worker", caps.Consolidations)
+	}
+}
+
 func TestCapabilitiesHealthyLocalWorker(t *testing.T) {
 	svc, store := heartbeatEnv(t)
 	svc.ASRProvider = "qwen"

@@ -195,6 +195,10 @@ def run() -> int:
         finally:
             _stop(profile_server)
             profile_log.close()
+        # Cross-session consolidation drives its own disposable profile plus a
+        # synthetic-consolidation worker through local-start.sh; the suite
+        # starts and stops that stack itself, isolated from the suites above.
+        subprocess.run([python, str(ROOT/'scripts/consolidation-synthetic-browser.py')], cwd=ROOT, env=env, check=True)
         # Serve the built application from Vite preview for the mocked browser
         # suites. Preview serves only built assets, so /api route mocks cannot
         # accidentally intercept source modules such as /src/api/client.ts.

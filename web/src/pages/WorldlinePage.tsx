@@ -21,6 +21,7 @@ import {
   type WorldlineStatus,
   type WorldlineThreadDetail,
   type WorldlineThreadEntry,
+  type WorldlineSemanticSuggestion,
   type WorldlineThreadSummary,
   type WorldlineThreadsResponse,
   type WorldlineTopic,
@@ -584,7 +585,7 @@ function WorldlineThreadsView({ query, refreshKey, zoom, setZoom, windowCenter, 
                 {isExpanded && <div className="wl-thread-expanded">
                   {detailErrors[thread.id] && <p className="wl-inline-error" role="alert">{detailErrors[thread.id]} <button className="link-button" onClick={() => void loadMore(thread)}>重试</button></p>}
                   {!detail && !detailErrors[thread.id] && <p className="wl-muted">正在载入来源片段…</p>}
-                  {entries.length > 0 ? <ol className="wl-thread-entries">{entries.slice(0, visibleEntries[thread.id] ?? 5).map((entry) => <li key={entry.id} className={selected?.entry.id === entry.id ? 'selected' : ''}><button type="button" onClick={() => selectEntry(thread, entry)}><time>{entry.mentioned_at ? dayLabel(Date.parse(entry.mentioned_at), true) : '提及日期未知'}</time><span className="wl-relation-label">{relationLabel(entry.relation)}</span><strong>{entry.summary}</strong><small>同主题不代表同一说话人 · {entry.conversation_ids.length || 1} 段来源会话</small><blockquote>{entry.evidence[0]?.text || entry.summary}</blockquote></button>{entry.semantic_suggestion && <SemanticSuggestionCard entry={entry} threadID={thread.id} threadEntries={allThreadEntries} version={data.version} onSelect={(source) => selectEntry(thread, source)} onReviewed={onRetry} />}</li>)}</ol> : <p className="wl-muted">目前没有带明确提及日期的来源。</p>}
+                  {entries.length > 0 ? <ol className="wl-thread-entries">{entries.slice(0, visibleEntries[thread.id] ?? 5).map((entry) => <li key={entry.id} className={selected?.entry.id === entry.id ? 'selected' : ''}><button type="button" onClick={() => selectEntry(thread, entry)}><time>{entry.mentioned_at ? dayLabel(Date.parse(entry.mentioned_at), true) : '提及日期未知'}</time><span className="wl-relation-label">{relationLabel(entry.relation)}</span><strong>{entry.summary}</strong><small>同主题不代表同一说话人 · {entry.conversation_ids.length || 1} 段来源会话</small><blockquote>{entry.evidence[0]?.text || entry.summary}</blockquote></button>{entry.semantic_suggestions?.map((suggestion) => <SemanticSuggestionCard key={suggestion.suggestion_id} suggestion={suggestion} threadID={thread.id} threadEntries={allThreadEntries} version={data.version} onSelect={(source) => selectEntry(thread, source)} onReviewed={onRetry} />)}</li>)}</ol> : <p className="wl-muted">目前没有带明确提及日期的来源。</p>}
                   {visibleEntries[thread.id] < entries.length && <button className="secondary-button wl-thread-more" type="button" onClick={() => setVisibleEntries((previous) => ({ ...previous, [thread.id]: (previous[thread.id] ?? 5) + 5 }))}>再显示 5 条提及</button>}
                   {unknownEntries.length > 0 && <section className="wl-thread-unknown"><h3>提及时间未知 <span>{detail?.unknown_entries_total ?? unknownEntries.length}</span></h3>{unknownEntries.slice(0, visibleUnknownEntries[thread.id] ?? 5).map((entry) => <button key={entry.id} type="button" onClick={() => selectEntry(thread, entry)}><strong>{entry.summary}</strong><small>提及时间未知；适用时间{dateValue(entry.claim.valid_from) || dateValue(entry.claim.valid_until) ? '另见详情' : '也未知'}</small></button>)}</section>}
                   {visibleUnknownEntries[thread.id] < unknownEntries.length && <button className="secondary-button wl-thread-more" type="button" onClick={() => setVisibleUnknownEntries((previous) => ({ ...previous, [thread.id]: (previous[thread.id] ?? 5) + 5 }))}>再显示 5 条未定位提及</button>}
@@ -614,15 +615,14 @@ function relationLabel(relation: string): string {
 
 function reviewStatusLabel(status?: string): string { return ({ accept:'已接受',reject:'已拒绝',insufficient:'证据不足',reopen:'重新核对' } as Record<string,string>)[status || ''] || '已处理' }
 
-function SemanticSuggestionCard({ entry, threadID, threadEntries, version, onSelect, onReviewed }: {
-  entry: WorldlineThreadEntry
+function SemanticSuggestionCard({ suggestion, threadID, threadEntries, version, onSelect, onReviewed }: {
+  suggestion: WorldlineSemanticSuggestion
   threadID: string
   threadEntries: WorldlineThreadEntry[]
   version: string
   onSelect: (source: WorldlineThreadEntry) => void
   onReviewed: () => void
 }) {
-  const suggestion = entry.semantic_suggestion
   const [pendingDecision, setPendingDecision] = useState<'accept'|'reject'|'insufficient'|'reopen'|null>(null)
   const [reviewError, setReviewError] = useState('')
   const [draftDecision, setDraftDecision] = useState<'accept'|'reject'|'insufficient'|'reopen'|null>(null)
@@ -630,7 +630,6 @@ function SemanticSuggestionCard({ entry, threadID, threadEntries, version, onSel
   const [reviewVersion, setReviewVersion] = useState(version)
   const [sourceDiffs, setSourceDiffs] = useState<Array<{label:string;before:string;after:string;evidence?:string}>>([])
   useEffect(() => setReviewVersion(version), [version])
-  if (!suggestion) return null
   const reviewableSuggestion = suggestion
   const sources = (suggestion.source_claim_ids || []).slice(0, 2).map((claimID) => threadEntries.find((candidate) => candidate.claim_id === claimID))
   const sourceDetails = [

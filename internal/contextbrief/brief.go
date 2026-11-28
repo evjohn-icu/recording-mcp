@@ -106,56 +106,60 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 	if store == nil {
 		return Result{}, errors.New("context brief: store required")
 	}
-	req = canonicalRequest(req)
-	if err := validate(req); err != nil {
-		return Result{}, err
-	}
-	if req.MaxItems == 0 {
-		req.MaxItems = 40
-	}
-	if req.MaxEvidence == 0 {
-		req.MaxEvidence = 80
-	}
-	if req.MaxBytes == 0 {
-		req.MaxBytes = 65536
-	}
-	if err := validateBudgets(req); err != nil {
-		return Result{}, err
-	}
 	tx, err := store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return Result{}, err
 	}
 	defer tx.Rollback()
+	snap, err := BuildSnapshot(ctx, tx, req)
+	if err != nil {
+		return Result{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Result{}, err
+	}
+	return snap.Result, nil
+}
+
+func BuildSnapshot(ctx context.Context, q Queryer, req Request) (Snapshot, error) {
+	tx, ok := q.(*sql.Tx)
+	if !ok || tx == nil {
+		return Snapshot{}, errors.New("context brief: snapshot requires a transaction")
+	}
+	var err error
+	req, err = NormalizeRequest(req)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	var retired int
 	err = tx.QueryRowContext(ctx, `SELECT retired FROM profile_control WHERE id=1`).Scan(&retired)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
 	if err != nil {
-		return Result{}, err
+		return Snapshot{}, err
 	}
 	if retired != 0 {
-		return Result{}, memory.ErrProfileRetired
+		return Snapshot{}, memory.ErrProfileRetired
 	}
 	filterSQL, filterArgs := scopeFilter(req.Scope)
 	query := `SELECT t.id,t.conversation_id,t.recording_id,COALESCE(t.speaker_scoped_id,''),t.content,t.global_start_ms,t.global_end_ms,r.recording_started_at,COALESCE((SELECT a.id FROM attachment_turns at JOIN source_attachments a ON a.id=at.attachment_id WHERE at.turn_id=t.id AND a.active=1 ORDER BY a.id LIMIT 1),''),COALESCE((SELECT a.transcript_revision FROM attachment_turns at JOIN source_attachments a ON a.id=at.attachment_id WHERE at.turn_id=t.id AND a.active=1 ORDER BY a.id LIMIT 1),'') FROM turns t JOIN recordings r ON r.id=t.recording_id WHERE ` + memory.CurrentSpeechTurnPredicate("t") + ` AND ` + filterSQL + ` ORDER BY t.id LIMIT 5001`
 	rows, err := tx.QueryContext(ctx, query, filterArgs...)
 	if err != nil {
-		return Result{}, err
+		return Snapshot{}, err
 	}
 	var all []rawTurn
 	for rows.Next() {
 		var x rawTurn
 		if err = rows.Scan(&x.id, &x.conv, &x.rec, &x.speaker, &x.text, &x.start, &x.end, &x.started, &x.attachment, &x.revision); err != nil {
 			rows.Close()
-			return Result{}, err
+			return Snapshot{}, err
 		}
 		all = append(all, x)
 	}
 	if err = rows.Err(); err != nil {
 		rows.Close()
-		return Result{}, err
+		return Snapshot{}, err
 	}
 	rows.Close()
 	sourceCapped := len(all) > 5000
@@ -166,37 +170,37 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 	for i := range all {
 		rs, e := tx.QueryContext(ctx, `SELECT topic_id FROM turn_topics WHERE turn_id=? ORDER BY topic_id`, all[i].id)
 		if e != nil {
-			return Result{}, e
+			return Snapshot{}, e
 		}
 		for rs.Next() {
 			var v string
 			if e = rs.Scan(&v); e != nil {
 				rs.Close()
-				return Result{}, e
+				return Snapshot{}, e
 			}
 			all[i].topics = append(all[i].topics, v)
 		}
 		if e = rs.Err(); e != nil {
 			rs.Close()
-			return Result{}, e
+			return Snapshot{}, e
 		}
 		rs.Close()
 		if all[i].speaker != "" {
 			rs, e = tx.QueryContext(ctx, `SELECT b.person_id FROM speaker_bindings b WHERE b.recording_id=? AND b.speaker_scoped_id=? AND b.status='confirmed' AND b.person_id IS NOT NULL AND b.transcript_revision=? AND EXISTS(SELECT 1 FROM turns t JOIN attachment_turns at ON at.turn_id=t.id JOIN source_attachments a ON a.id=at.attachment_id WHERE t.id=? AND t.recording_id=b.recording_id AND t.speaker_scoped_id=b.speaker_scoped_id AND a.active=1 AND a.transcript_revision=b.transcript_revision AND `+memory.CurrentTurnPredicate("t")+`) ORDER BY b.version DESC LIMIT 1`, all[i].rec, all[i].speaker, all[i].revision, all[i].id)
 			if e != nil {
-				return Result{}, e
+				return Snapshot{}, e
 			}
 			for rs.Next() {
 				var v string
 				if e = rs.Scan(&v); e != nil {
 					rs.Close()
-					return Result{}, e
+					return Snapshot{}, e
 				}
 				all[i].people = append(all[i].people, v)
 			}
 			if e = rs.Err(); e != nil {
 				rs.Close()
-				return Result{}, e
+				return Snapshot{}, e
 			}
 			rs.Close()
 		}
@@ -276,7 +280,7 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 			var startMS, endMS sql.NullInt64
 			if err = hRows.Scan(&id, &tag, &note, &turnID, &recordingID, &version, &anchorKind, &startMS, &endMS, &attachmentID, &revision); err != nil {
 				hRows.Close()
-				return Result{}, err
+				return Snapshot{}, err
 			}
 			var relevant []Evidence
 			if anchorKind == "turn" && turnID != "" {
@@ -308,7 +312,7 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 				rs, e := tx.QueryContext(ctx, `SELECT t.id FROM attachment_turns at JOIN turns t ON t.id=at.turn_id WHERE at.attachment_id=? AND t.global_start_ms IS NOT NULL AND t.global_end_ms IS NOT NULL AND `+overlap+` AND `+memory.CurrentTurnPredicate("t")+` AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient') ORDER BY t.id`, args...)
 				if e != nil {
 					hRows.Close()
-					return Result{}, e
+					return Snapshot{}, e
 				}
 				allRelevant := true
 				for rs.Next() {
@@ -316,7 +320,7 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 					if e = rs.Scan(&tid); e != nil {
 						rs.Close()
 						hRows.Close()
-						return Result{}, e
+						return Snapshot{}, e
 					}
 					ev, ok := selectedByTurn[tid]
 					if !ok || ev.SourceAttachmentID != attachmentID || ev.TranscriptRevision != revision {
@@ -328,7 +332,7 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 				if e = rs.Err(); e != nil {
 					rs.Close()
 					hRows.Close()
-					return Result{}, e
+					return Snapshot{}, e
 				}
 				rs.Close()
 				if !allRelevant {
@@ -352,28 +356,28 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 		}
 		if err = hRows.Err(); err != nil {
 			hRows.Close()
-			return Result{}, err
+			return Snapshot{}, err
 		}
 		hRows.Close()
 	} else if !strings.Contains(err.Error(), "no such table") {
-		return Result{}, err
+		return Snapshot{}, err
 	}
 	// A current note is emitted only when every cited turn survived current
 	// source filtering, ambient filtering, and the explicit request scope.
 	nRows, nErr := tx.QueryContext(ctx, `SELECT n.id,n.conversation_id,n.kind,n.summary,n.annotation_version,n.topic_ids_json FROM notes n WHERE NOT `+memory.NoteStalePredicate("n")+` AND NOT EXISTS(SELECT 1 FROM note_evidence ne JOIN turn_classes tc ON tc.turn_id=ne.turn_id WHERE ne.note_id=n.id AND ne.ordinal=0 AND tc.class='ambient') AND EXISTS(SELECT 1 FROM note_evidence scope_e WHERE scope_e.note_id=n.id AND scope_e.turn_id IN (`+inClause+`)) ORDER BY n.id`, inArgs...)
 	if nErr != nil {
-		return Result{}, nErr
+		return Snapshot{}, nErr
 	}
 	for nRows.Next() {
 		var id, conv, kind, summary, version, topicJSON string
 		if nErr = nRows.Scan(&id, &conv, &kind, &summary, &version, &topicJSON); nErr != nil {
 			nRows.Close()
-			return Result{}, nErr
+			return Snapshot{}, nErr
 		}
 		rs, e := tx.QueryContext(ctx, `SELECT turn_id FROM note_evidence WHERE note_id=? ORDER BY ordinal,turn_id`, id)
 		if e != nil {
 			nRows.Close()
-			return Result{}, e
+			return Snapshot{}, e
 		}
 		var refs []string
 		var evidenceTurns []string
@@ -383,7 +387,7 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 			if e = rs.Scan(&tid); e != nil {
 				rs.Close()
 				nRows.Close()
-				return Result{}, e
+				return Snapshot{}, e
 			}
 			ev, ok := selectedByTurn[tid]
 			if !ok {
@@ -396,7 +400,7 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 		if e = rs.Err(); e != nil {
 			rs.Close()
 			nRows.Close()
-			return Result{}, e
+			return Snapshot{}, e
 		}
 		rs.Close()
 		if !valid || len(refs) == 0 {
@@ -405,7 +409,7 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 		var topicIDs []string
 		if e := json.Unmarshal([]byte(topicJSON), &topicIDs); e != nil {
 			nRows.Close()
-			return Result{}, e
+			return Snapshot{}, e
 		}
 		var primaryStart *int64
 		if len(evidenceTurns) > 0 {
@@ -440,7 +444,7 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 	}
 	if nErr = nRows.Err(); nErr != nil {
 		nRows.Close()
-		return Result{}, nErr
+		return Snapshot{}, nErr
 	}
 	nRows.Close()
 	// Existing contradiction links are retained as hints, with no attempt to
@@ -451,12 +455,12 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 			var id, reason, raw, status string
 			if lErr = lRows.Scan(&id, &reason, &raw, &status); lErr != nil {
 				lRows.Close()
-				return Result{}, lErr
+				return Snapshot{}, lErr
 			}
 			var turnIDs []string
 			if lErr = json.Unmarshal([]byte(raw), &turnIDs); lErr != nil {
 				lRows.Close()
-				return Result{}, lErr
+				return Snapshot{}, lErr
 			}
 			refs := []string{}
 			valid := len(turnIDs) > 0
@@ -480,11 +484,11 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 		}
 		if lErr = lRows.Err(); lErr != nil {
 			lRows.Close()
-			return Result{}, lErr
+			return Snapshot{}, lErr
 		}
 		lRows.Close()
 	} else if !strings.Contains(lErr.Error(), "no such table") {
-		return Result{}, lErr
+		return Snapshot{}, lErr
 	}
 	res.Coverage.SelectedTurns = len(res.Evidence)
 	res.Coverage.OmittedTurns = res.Coverage.EligibleTurns - res.Coverage.SelectedTurns
@@ -511,7 +515,11 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 		}{"context-brief/0.1", req, res}))
 		res.SnapshotID = hex.EncodeToString(h[:])
 		if len(mustJSON(res))+1 <= req.MaxBytes {
-			return res, nil
+			sources, err := snapshotSources(ctx, q, res)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			return Snapshot{Result: res, Sources: sources}, nil
 		}
 		res.Truncated = true
 		res.Gaps = appendUniqueGap(res.Gaps, Gap{"byte_budget", "output limited by byte budget"})
@@ -531,7 +539,7 @@ func Build(ctx context.Context, store *memory.Store, req Request) (Result, error
 			res.Evidence = res.Evidence[:len(res.Evidence)-1]
 			continue
 		}
-		return Result{}, fmt.Errorf("context brief: max_bytes too small for response skeleton")
+		return Snapshot{}, fmt.Errorf("context brief: max_bytes too small for response skeleton")
 	}
 }
 
