@@ -45,7 +45,7 @@ def flag_value(argv: list[str], flag: str) -> str:
 
 
 class LocalStartTests(unittest.TestCase):
-    def run_fake_pair(self, failing, configured=False, local_asr=False, embedding=False):
+    def run_fake_pair(self, failing, configured=False, local_asr=False, embedding=False, extra_env=None):
         with tempfile.TemporaryDirectory(prefix="local-start-test-") as tmp:
             root = Path(tmp)
             (root / "scripts").mkdir()
@@ -60,7 +60,9 @@ class LocalStartTests(unittest.TestCase):
                 path.write_text(textwrap.dedent(body))
                 path.chmod(0o755)
             env = {k: v for k, v in os.environ.items()
-                   if not k.startswith(("GENERATOR_", "WORLDLINE_", "BRIEF_POLISH_", "ASR_"))}
+                   if not k.startswith(("GENERATOR_", "WORLDLINE_", "BRIEF_POLISH_", "ASR_",
+                                        "EMBED_", "SEMANTIC_", "CONSOLIDATE_"))
+                   and k not in ("DAILY_SEARCH", "WORKER_STAGES", "WORKER_HEALTH_PORT", "ALLOW_SYNTHETIC")}
             env.update(ARGS_LOG=str(log), STOP_MARKER=str(stopped), READY_MARKER=str(root / "ready"),
                        FAIL_CHILD=failing)
             if local_asr:
@@ -79,6 +81,8 @@ class LocalStartTests(unittest.TestCase):
                            GENERATOR_ENDPOINT="http://127.0.0.1:18080/v1/chat/completions",
                            GENERATOR_MODEL="synthetic-config-only",
                            WORLDLINE_DECISION_URL="http://127.0.0.1:18799/v1/systemone")
+            if extra_env:
+                env.update(extra_env)
             proc = subprocess.run(
                 [str(root / "scripts" / "local-start.sh"), "fixture", "28771", str(root / "profiles with spaces")],
                 env=env, capture_output=True, text=True, timeout=10,
@@ -141,6 +145,7 @@ class LocalStartTests(unittest.TestCase):
                     self.assertEqual(flag_value(args, "--asr-device"), "cuda:1")
                     self.assertEqual(flag_value(args, "--asr-revision"), "deadbeef")
                     self.assertEqual(flag_value(args, "--asr-script"), "/opt/asr/run.py")
+            return argv
 
     def test_worker_exit_stops_web_and_propagates_status(self):
         self.run_fake_pair("worker")
@@ -156,6 +161,41 @@ class LocalStartTests(unittest.TestCase):
 
     def test_embedding_configuration_reaches_both_services(self):
         self.run_fake_pair("worker", embedding=True)
+
+    def test_pi_consolidation_omits_implicit_generator_flag(self):
+        argv = self.run_fake_pair("worker", extra_env={
+            "CONSOLIDATE_PI_PROVIDER": "fixture-provider",
+            "CONSOLIDATE_PI_MODELS_FILE": "/tmp/synthetic models.json",
+            "CONSOLIDATE_MODEL": "saved-model",
+        })
+        worker = argv["worker"]
+        self.assertNotIn("--consolidate-generator", worker)
+        self.assertEqual(flag_value(worker, "--consolidate-pi-provider"), "fixture-provider")
+        self.assertEqual(flag_value(worker, "--consolidate-pi-models-file"), "/tmp/synthetic models.json")
+        self.assertEqual(flag_value(worker, "--consolidate-model"), "saved-model")
+        self.assertNotIn("--consolidate-pi-provider", argv["web"])
+
+    def test_pi_consolidation_preserves_explicit_generator_for_validation(self):
+        for generator in ("off", "openai", "synthetic"):
+            with self.subTest(generator=generator):
+                argv = self.run_fake_pair("worker", extra_env={
+                    "CONSOLIDATE_PI_PROVIDER": "fixture-provider",
+                    "CONSOLIDATE_PROVIDER": generator,
+                })
+                self.assertEqual(flag_value(argv["worker"], "--consolidate-generator"), generator)
+                self.assertEqual(flag_value(argv["worker"], "--consolidate-pi-provider"), "fixture-provider")
+
+    def test_selected_stages_only_reach_worker(self):
+        argv = self.run_fake_pair("worker", extra_env={"WORKER_STAGES": "embed,consolidate"})
+        self.assertEqual(flag_value(argv["worker"], "--stages"), "embed,consolidate")
+        self.assertNotIn("--stages", argv["web"])
+
+    def test_daily_search_is_explicit_and_only_reaches_web(self):
+        for enabled in ("1", "0"):
+            with self.subTest(enabled=enabled):
+                argv = self.run_fake_pair("worker", embedding=True, extra_env={"DAILY_SEARCH": enabled})
+                self.assertEqual("--daily-search" in argv["web"], enabled == "1")
+                self.assertNotIn("--daily-search", argv["worker"])
 
     def test_missing_built_site_fails_before_launch(self):
         with tempfile.TemporaryDirectory(prefix="local-start-test-") as tmp:

@@ -349,3 +349,9 @@ Qwen+RRF 将 3 个 raw 前 12 条未命中的目标带到第 3、2、1 位；剩
 
 真实日常 Profile 已通过浏览器登录，搜索页默认混合/v2、跨会话归纳面板可见、页面错误 0，未保存私人页面截图。Web 8788、worker 8789、embedding 8790 三个健康端点均返回 200；实时能力报告归纳可用。主库注册数仍为 0，未代用户建立范围、发送真实来源做归纳或开启自动维护。
 
+
+### 日常启动接线回归补充
+
+`scripts.test_local_start` 补充 Pi 选择时省略隐式 generator flag、显式 generator 仍交 worker 冲突校验、指定 stages 只传 worker、日常开关只传 Web 的回归，并隔离宿主的模型和阶段变量。向测试进程故意注入冲突的 `DAILY_SEARCH` / `WORKER_STAGES` / embedding / consolidation 环境后运行 `python3 -m unittest scripts.test_local_start -v`，10 项通过；全部使用临时合成程序和配置。
+
+日常私有环境显式固定 Pi models.json 路径，服务重启成功。对实际进程参数核验：worker 使用该固定路径和 `embed,consolidate`；embedding 使用共享 GPU 锁。已认证能力仍宣告日常检索，归纳心跳 enabled/available 均为 1，注册数仍为 0。未新增模型调用或自动维护范围。
