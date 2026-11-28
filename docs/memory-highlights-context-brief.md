@@ -119,6 +119,8 @@ worker 使用独立的 `--consolidate-generator off|synthetic|openai`，默认 o
 
 使用 `local-start.sh` 时，对应环境变量为 `CONSOLIDATE_PROVIDER`、`CONSOLIDATE_ENDPOINT`、`CONSOLIDATE_MODEL`、`CONSOLIDATE_KEY_ENV`、`CONSOLIDATE_TIMEOUT`。合成演示额外设置 `ALLOW_SYNTHETIC=1`。这些配置与已有候选抽取 `GENERATOR_*` 相互独立；默认不会开启归纳模型。MCP 只读工具 `list_consolidations` 接受可选 `registration_id` 和 `limit`（默认 20、上限 100）；省略 ID 返回无正文列表，指定 ID 执行当前来源复核，不新增 MCP 写入或确认路径。
 
+已有 Pi 模型配置时，可用 `CONSOLIDATE_PI_PROVIDER` 和 `CONSOLIDATE_MODEL` 启动 worker，或直接传 `--consolidate-pi-provider`、`--consolidate-model`；可选 `CONSOLIDATE_PI_MODELS_FILE` / `--consolidate-pi-models-file` 指定配置文件。选定 provider 后启用真实 OpenAI 兼容生成器，密钥只在应用启动时从保存的配置或命名环境变量读取，不执行密钥命令。Pi 选择与显式端点/密钥配置互斥；未选定任何生成器时仍默认 off。日常接入步骤见 [本机运行说明](local-v2.md#日常检索与归纳)。
+
 列表只返回注册元数据，不含归纳正文。读取单个归纳时，在同一读取事务中重建简报并校验保存的来源 manifest；来源修订、正文、人物绑定、记忆重点、关联状态或范围内证据集合变化后，返回 `stale=true`、`stale_reason=sources_changed` 并隐藏旧正文。重新生成后才显示新结果。coverage、gaps、truncated 和 model 随结果保存，不能把有限范围的归纳解释成全部历史。
 
 注册更新和删除必须提供 `expected_version`；成功生成也会推进注册版本。入队 payload 按规范化字段排序计算 SHA-256，包含当前注册版本、简报快照、来源指纹和 `request_id`。相同 request_id、相同哈希返回原任务；任何字段改变返回 `consolidation request conflict`，不得用旧版本覆盖当前 payload 来接受重放。

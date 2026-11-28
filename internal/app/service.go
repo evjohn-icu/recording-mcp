@@ -39,6 +39,12 @@ type Service struct {
 	// ASRInitError is non-empty when local ASR failed to initialize at startup.
 	// The rest of the product keeps working; Capabilities reports the reason.
 	ASRInitError string
+	// DailySearch switches the web search defaults: retrieval_version
+	// defaults to v2 and an unconstrained v2 query defaults to rrf fusion.
+	// It is set only at startup from --daily-search, never per request, and
+	// requires a real semantic provider.
+	DailySearch bool
+
 	// AudioDir is the cloud-sync audio directory. Every served clip must live
 	// beneath it; an empty value disables audio serving instead of allowing
 	// paths relative to the process working directory.

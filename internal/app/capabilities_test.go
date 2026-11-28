@@ -1,7 +1,9 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -196,6 +198,37 @@ func v3CapabilityPolicy(providerID, modelID string) *contextbuild.AdmissionPolic
 // keep v3 unavailable so the UI never lets users queue v3 searches that
 // admission would have to reject; a nil policy or nil semantic short-circuits
 // to unavailable.
+// TestCapabilitiesDailySearchDefaults pins the two capability shapes: a normal
+// deployment keeps default_version v1 with no daily-search fields in the JSON,
+// while DailySearch=true reports v2/rrf through the new optional fields.
+func TestCapabilitiesDailySearchDefaults(t *testing.T) {
+	svc, _ := heartbeatEnv(t)
+
+	caps, err := svc.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caps.Retrieval.DailySearch || caps.Retrieval.DefaultFusion != "" || caps.Retrieval.DefaultVersion != "v1" {
+		t.Fatalf("normal retrieval capability = %+v, want v1 with no daily-search fields", caps.Retrieval)
+	}
+	raw, err := json.Marshal(caps.Retrieval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("daily_search")) || bytes.Contains(raw, []byte("default_fusion")) {
+		t.Fatalf("normal deployment JSON must not gain daily-search fields: %s", raw)
+	}
+
+	svc.DailySearch = true
+	caps, err = svc.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !caps.Retrieval.DailySearch || caps.Retrieval.DefaultVersion != "v2" || caps.Retrieval.DefaultFusion != "rrf" {
+		t.Fatalf("daily retrieval capability = %+v, want v2/daily_search/default_fusion rrf", caps.Retrieval)
+	}
+}
+
 func TestCapabilitiesV3AvailableRequiresMatchingAdmissionIdentity(t *testing.T) {
 	svc, _ := heartbeatEnv(t)
 	svc.Semantic = &capabilitiesSemanticStub{describe: "openai-compat/text-embedding@768"}

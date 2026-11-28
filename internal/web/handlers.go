@@ -279,6 +279,33 @@ func (s *Server) handleHybrid(w http.ResponseWriter, r *http.Request) {
 		writeBadRequest(w, "retrieval_version must be v1, v2 or v3")
 		return
 	}
+	topic := strings.TrimSpace(r.URL.Query().Get("topic_id"))
+	// fusion is opt-in; the daily profile supplies defaults below. Explicit
+	// values always win, and an explicit raw must be able to opt out of rrf
+	// under the daily profile.
+	fusion := strings.TrimSpace(r.URL.Query().Get("fusion"))
+	if fusion != "" && fusion != "raw" && fusion != "rrf" {
+		writeBadRequest(w, "fusion must be raw or rrf")
+		return
+	}
+	if version == "" && s.svc.DailySearch {
+		version = "v2"
+	}
+	if fusion == "" && s.svc.DailySearch && version == "v2" && mode != "lexical" && topic == "" {
+		fusion = "rrf"
+	}
+	// Mirror the contextbuild validation so illegal combinations stay 400
+	// instead of surfacing as an internal error later.
+	if fusion == "rrf" {
+		if version != "v2" {
+			writeBadRequest(w, "build_context: rrf requires retrieval_version v2")
+			return
+		}
+		if topic != "" {
+			writeBadRequest(w, "build_context: rrf does not support topic-scoped queries")
+			return
+		}
+	}
 	poolLimit, err := queryInt(r, "rerank_candidate_limit", 64, 1, 128)
 	if err != nil {
 		writeBadRequest(w, err.Error())
@@ -319,10 +346,11 @@ func (s *Server) handleHybrid(w http.ResponseWriter, r *http.Request) {
 		MaxItems:             maxItems,
 		MaxBytes:             maxBytes,
 		RetrievalVersion:     version,
+		Fusion:               fusion,
 		RerankCandidateLimit: poolLimit,
 		IncludeRawEvidence:   includeRawEvidence,
 	}
-	if topic := strings.TrimSpace(r.URL.Query().Get("topic_id")); topic != "" {
+	if topic != "" {
 		req.TopicIDs = []string{topic}
 	}
 	pkg, err := s.svc.BuildContext(r.Context(), req)

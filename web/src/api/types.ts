@@ -157,7 +157,7 @@ export interface Capabilities {
   version: string
   asr: ASRCapability
   generator: { enabled: boolean }
-  retrieval?: { default_version: string; v2_available: boolean; v3_available: boolean }
+  retrieval?: { default_version: string; v2_available: boolean; v3_available: boolean; daily_search?: boolean; default_fusion?: 'raw' | 'rrf' }
   worker: { alive: boolean; count: number }
   limits: { upload_bytes: number }
 }
@@ -401,6 +401,7 @@ export interface ContextPackage {
     evidence_refs: string[]
   }
   trace: {
+    fusion?: string
     lexical: { query: string; hit_ids: string[] }
     semantic: {
       query?: string
@@ -446,6 +447,7 @@ export interface HybridParams {
   q: string
   mode: 'hybrid' | 'lexical'
   retrieval_version?: RetrievalVersion
+  fusion?: 'raw' | 'rrf'
   topic_id?: string
   conversation_id?: string
   started_after?: string

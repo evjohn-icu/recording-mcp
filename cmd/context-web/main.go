@@ -99,6 +99,19 @@ func serveHTTP(addr string, handler http.Handler) error {
 	}
 }
 
+// validateDailySearch rejects the daily profile without a real semantic
+// provider: the offline hash embedder and "off" would advertise v2/rrf
+// defaults that they cannot actually deliver.
+func validateDailySearch(daily bool, provider string) error {
+	if !daily {
+		return nil
+	}
+	if provider != "openai" {
+		return fmt.Errorf("--daily-search requires --semantic-provider=openai; %q is not a real semantic provider", provider)
+	}
+	return nil
+}
+
 func main() {
 	log.SetOutput(os.Stderr)
 	dbPath := flag.String("db", "", "SQLite memory database (legacy mode; mutually exclusive with --profile)")
@@ -137,6 +150,7 @@ func main() {
 	semanticModel := flag.String("semantic-model", "", "embedding model name (required when --semantic-provider=openai)")
 	semanticKeyEnv := flag.String("semantic-key-env", "", "environment variable holding the embeddings API key (openai only)")
 	semanticInputType := flag.Bool("semantic-input-type", false, "send the non-standard input_type field (needed by the bundled Qwen embedding server)")
+	dailySearch := flag.Bool("daily-search", false, "daily profile: hybrid search defaults to v2 with rrf fusion (requires --semantic-provider=openai)")
 	audioAnalysisConfig := flag.String("audio-analysis-config", "", "path to an audio-analysis-config-v1 JSON (empty disables audio analysis)")
 	decisionURL := flag.String("decision-url", "", "optional Decision engine endpoint used to rerank hybrid search items (empty disables reranking)")
 	sufficiencyURL := flag.String("sufficiency-url", "", "optional Decision endpoint for v2 evidence sufficiency (empty disables assessment)")
@@ -153,6 +167,9 @@ func main() {
 	briefPolishPiProvider := flag.String("brief-polish-pi-provider", "", "explicit Pi provider for brief polishing; never executes key commands")
 	briefPolishPiModels := flag.String("brief-polish-pi-models-file", "", "Pi models.json path (only read with --brief-polish-pi-provider)")
 	flag.Parse()
+	if err := validateDailySearch(*dailySearch, strings.TrimSpace(*semanticProvider)); err != nil {
+		log.Fatal(err)
+	}
 	var audioCfg *audioanalysis.Config
 	if raw := strings.TrimSpace(*audioAnalysisConfig); raw != "" {
 		loaded, err := audioanalysis.LoadConfig(raw)
@@ -286,6 +303,7 @@ func main() {
 				rerank = &contextbuild.DecisionReranker{Engine: &decision.SystemOneClient{Endpoint: strings.TrimSpace(*decisionURL), Model: *decisionModel}}
 			}
 			svc := app.New(store, retriever, rerank, paths.Audio)
+			svc.DailySearch = *dailySearch
 			svc.AdmissionPolicy = admissionPolicy
 			if audioCfg != nil {
 				svc.AudioConfig = audioCfg
@@ -442,6 +460,7 @@ func main() {
 		rerank = &contextbuild.DecisionReranker{Engine: &decision.SystemOneClient{Endpoint: strings.TrimSpace(*decisionURL), Model: *decisionModel}}
 	}
 	svc := app.New(store, retriever, rerank, *audioDir)
+	svc.DailySearch = *dailySearch
 	svc.AdmissionPolicy = admissionPolicy
 	if audioCfg != nil {
 		svc.AudioConfig = audioCfg

@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { getCapabilities, getTopics, search, searchHybrid } from '../api/client'
-import { availableRetrievalVersions, resolveRetrievalVersion } from '../api/retrieval-version'
+import {
+  availableRetrievalVersions,
+  resolveDefaultRetrievalVersion,
+  resolveEffectiveFusion,
+  type FusionMode,
+} from '../api/retrieval-version'
 import type { HybridView, Item, SearchHit, SearchPageView, Topic } from '../api/types'
 import { useApi } from '../hooks/useApi'
 import { Filters, type FilterValues } from '../components/Filters'
@@ -11,10 +16,15 @@ import { SufficiencyPanel } from '../components/SufficiencyPanel'
 
 type Scope = 'raw' | 'derived' | 'both'
 
-const VERSION_LABELS = {
-  v1: 'v1（默认）',
-  v2: 'v2（实验；质量因查询而异）',
-  v3: 'v3（实验；证据准入）',
+// The "(默认)" marker follows the backend's advertised default so a daily v2
+// deployment no longer labels v1 as the default (legacy deployments keep the
+// old labels because default_version is absent there).
+function versionLabels(defaultVersion: string | undefined) {
+  return {
+    v1: `v1${defaultVersion === 'v1' ? '（默认）' : ''}`,
+    v2: `v2${defaultVersion === 'v2' ? '（默认）' : '（实验；质量因查询而异）'}`,
+    v3: `v3${defaultVersion === 'v3' ? '（默认）' : '（实验；证据准入）'}`,
+  }
 }
 
 function itemToHit(item: Item, titles: Record<string, string>, isHybrid: boolean): SearchHit {
@@ -46,6 +56,9 @@ function Diagnostics({ hybrid }: { hybrid: HybridView }) {
           <p className="diagnostics-degraded" role="status">
             降级：{rerankMissing ? '未配置重排' : '语义不可用或索引为空'} — {hybrid.degrade_reason}
           </p>
+        )}
+        {hybrid.trace.fusion && (
+          <p>融合方式：{hybrid.trace.fusion === 'rrf' ? 'RRF（检索融合）' : '原始分支分数'}</p>
         )}
         <p>语义索引条目：{hybrid.trace.semantic.indexed}</p>
         <p>字面命中：{hybrid.trace.lexical.hit_ids.length} 条</p>
@@ -89,12 +102,30 @@ function SearchPageContent() {
   const [params, setParams] = useSearchParams()
   const q = params.get('q') || ''
   const scope = (params.get('scope') as Scope | null) || 'both'
-  const hybridEnabled = params.get('hybrid') === '1'
-  const mode = hybridEnabled ? 'hybrid' : 'lexical'
   const capabilities = useApi((signal) => getCapabilities(signal), [])
-  const v3Available = capabilities.data?.retrieval?.v3_available === true
-  const retrievalVersion = resolveRetrievalVersion(params.get('retrieval_version'))
+  const retrieval = capabilities.data?.retrieval
+  // Capabilities are "resolved" once they loaded or definitively failed; on
+  // failure the page keeps working on the legacy path (v1, hybrid off).
+  const capabilitiesResolved = capabilities.data !== undefined || capabilities.error !== undefined
+  const dailySearch = retrieval?.daily_search === true
+  const backendDefaultVersion = retrieval?.default_version
+  // hybrid=1 forces hybrid on, hybrid=0 keeps it explicitly off, and with no
+  // parameter a daily deployment defaults to hybrid while legacy stays lexical.
+  const hybridParam = params.get('hybrid')
+  const hybridEnabled = hybridParam === '1' || (hybridParam === null && dailySearch)
+  const mode = hybridEnabled ? 'hybrid' : 'lexical'
+  const v3Available = retrieval?.v3_available === true
+  const retrievalVersion = resolveDefaultRetrievalVersion(params.get('retrieval_version'), backendDefaultVersion)
+  const fusion: FusionMode = resolveEffectiveFusion({
+    urlFusion: params.get('fusion'),
+    retrievalVersion,
+    hybridEnabled,
+    topicId: params.get('topic_id') || undefined,
+    dailySearch,
+    backendDefaultFusion: retrieval?.default_fusion,
+  })
   const pickerVersions = availableRetrievalVersions(v3Available || retrievalVersion === 'v3')
+  const versionLabelsMap = versionLabels(capabilitiesResolved ? backendDefaultVersion : undefined)
   const filters: FilterValues = {
     startedAfter: params.get('started_after') || undefined,
     startedBefore: params.get('started_before') || undefined,
@@ -125,7 +156,7 @@ function SearchPageContent() {
 
   const lexical = useApi(
     (signal) =>
-      !hybridEnabled && q.trim()
+      capabilitiesResolved && !hybridEnabled && q.trim()
         ? search(
             {
               q,
@@ -139,17 +170,18 @@ function SearchPageContent() {
             signal,
           ).then((page) => ({ page, cursor }))
         : Promise.resolve({ page: { hits: [], degraded: false } as SearchPageView, cursor }),
-    [q, scope, filterKey, cursor, hybridEnabled],
+    [q, scope, filterKey, cursor, hybridEnabled, capabilitiesResolved],
   )
 
   const hybrid = useApi(
     (signal) =>
-      hybridEnabled && q.trim()
+      capabilitiesResolved && hybridEnabled && q.trim()
         ? searchHybrid(
             {
               q,
               mode,
               retrieval_version: retrievalVersion,
+              fusion,
               topic_id: filters.topicId,
               started_after: filters.startedAfter,
               started_before: filters.startedBefore,
@@ -158,7 +190,7 @@ function SearchPageContent() {
             signal,
           )
         : Promise.resolve<HybridView | undefined>(undefined),
-    [q, mode, retrievalVersion, filterKey, hybridEnabled],
+    [q, mode, retrievalVersion, fusion, filterKey, hybridEnabled, capabilitiesResolved],
   )
 
   const topics = useApi((signal) => getTopics(undefined, signal), [])
@@ -183,7 +215,7 @@ function SearchPageContent() {
   useEffect(() => {
     setExtraHits([])
     setNextCursor(undefined)
-  }, [q, scope, retrievalVersion, filterKey, hybridEnabled])
+  }, [q, scope, retrievalVersion, fusion, filterKey, hybridEnabled])
 
   function updateParams(next: Partial<Record<string, string | undefined>>) {
     const updated = new URLSearchParams(params)
@@ -240,7 +272,7 @@ function SearchPageContent() {
           <input
             type="checkbox"
             checked={hybridEnabled}
-            onChange={(event) => updateParams({ hybrid: event.target.checked ? '1' : undefined })}
+            onChange={(event) => updateParams({ hybrid: event.target.checked ? '1' : '0' })}
           />
           混合检索（实验）
         </label>
@@ -249,7 +281,7 @@ function SearchPageContent() {
             检索版本
             <select aria-label="检索版本" value={retrievalVersion} onChange={(event) => updateParams({ retrieval_version: event.target.value })}>
               {pickerVersions.map((version) => (
-                <option key={version} value={version}>{VERSION_LABELS[version]}</option>
+                <option key={version} value={version}>{versionLabelsMap[version]}</option>
               ))}
             </select>
           </label>

@@ -50,6 +50,7 @@ func testTranscript() memory.Transcript {
 // testEnv is one server over a fresh store, already authenticated.
 type testEnv struct {
 	server   *Server
+	svc      *app.Service
 	http     *httptest.Server
 	store    *memory.Store
 	convID   string
@@ -82,7 +83,8 @@ func newTestEnv(t *testing.T, webDir string) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := &testEnv{server: server, http: httptest.NewServer(server.Handler()), store: store, convID: ann.ConversationID, audioDir: audioDir}
+	svc := server.svc
+	env := &testEnv{server: server, svc: svc, http: httptest.NewServer(server.Handler()), store: store, convID: ann.ConversationID, audioDir: audioDir}
 	t.Cleanup(env.http.Close)
 
 	resp := env.raw(t, http.MethodPost, "/api/session", `{"token":"test-token"}`, func(r *http.Request) { r.Header.Set("Origin", env.http.URL) })
@@ -888,5 +890,189 @@ func TestHealthReflectsDatabaseFailure(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"degraded"`) || !strings.Contains(string(body), `"unavailable"`) {
 		t.Fatalf("healthz body: %s", body)
+	}
+}
+
+// newDailyTestEnv enables the daily-search profile on the shared test env so
+// the hybrid handler's default resolution can be exercised end to end.
+func newDailyTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	env := newTestEnv(t, "")
+	env.svc.DailySearch = true
+	return env
+}
+
+func hybridTrace(t *testing.T, data []byte) map[string]any {
+	t.Helper()
+	var view struct {
+		Trace map[string]any `json:"trace"`
+	}
+	if err := json.Unmarshal(data, &view); err != nil {
+		t.Fatal(err)
+	}
+	return view.Trace
+}
+
+func hybridHasFusion(t *testing.T, data []byte) bool {
+	t.Helper()
+	if _, ok := hybridTrace(t, data)["fusion"]; ok {
+		return true
+	}
+	return strings.Contains(string(data), `"fusion":"rrf"`) || strings.Contains(string(data), `"fusion":"raw"`)
+}
+
+// TestHybridDailySearchDefaults pins that a daily deployment defaults to v2
+// with RRF fusion on a plain hybrid query, and falls back to raw (no fusion
+// field) for lexical mode and topic-scoped queries.
+func TestHybridDailySearchDefaults(t *testing.T) {
+	env := newDailyTestEnv(t)
+
+	status, data := env.do(t, http.MethodGet, "/api/search/hybrid?q=%E9%A2%84%E7%AE%97", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("daily hybrid failed: %d %s", status, data)
+	}
+	var view struct {
+		Trace       map[string]any `json:"trace"`
+		Sufficiency map[string]any `json:"sufficiency"`
+	}
+	if err := json.Unmarshal(data, &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Trace["fusion"] != "rrf" {
+		t.Fatalf("daily default fusion = %v, want rrf (trace %v)", view.Trace["fusion"], view.Trace)
+	}
+	if len(view.Sufficiency) == 0 {
+		t.Fatalf("daily default must select v2 (sufficiency present), got: %s", data)
+	}
+
+	// Lexical mode stays on the old fusion path even in daily mode.
+	status, data = env.do(t, http.MethodGet, "/api/search/hybrid?q=%E9%A2%84%E7%AE%97&mode=lexical", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("daily lexical failed: %d %s", status, data)
+	}
+	if _, ok := hybridTrace(t, data)["fusion"]; ok {
+		t.Fatalf("lexical mode must not default to rrf: %s", data)
+	}
+
+	// Topic-scoped queries cannot fuse: the default must be raw.
+	status, data = env.do(t, http.MethodGet, "/api/search/hybrid?q=%E9%A2%84%E7%AE%97&topic_id=topic:web", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("daily topic-scoped failed: %d %s", status, data)
+	}
+	if _, ok := hybridTrace(t, data)["fusion"]; ok {
+		t.Fatalf("topic-scoped query must not default to rrf: %s", data)
+	}
+}
+
+// TestHybridDailySearchExplicitControls pins that explicit retrieval_version
+// and fusion always win over the daily defaults, and invalid combinations are
+// still rejected with 400.
+func TestHybridDailySearchExplicitControls(t *testing.T) {
+	env := newDailyTestEnv(t)
+
+	// Explicit v1 keeps the literal legacy behavior, including no fusion.
+	status, data := env.do(t, http.MethodGet, "/api/search/hybrid?q=%E9%A2%84%E7%AE%97&mode=lexical&retrieval_version=v1", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("daily explicit v1 failed: %d %s", status, data)
+	}
+	var view struct {
+		Trace       map[string]any `json:"trace"`
+		Sufficiency []any          `json:"sufficiency"`
+	}
+	if err := json.Unmarshal(data, &view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Sufficiency) != 0 {
+		t.Fatalf("daily mode must not override explicit v1: %s", data)
+	}
+	if _, ok := view.Trace["fusion"]; ok {
+		t.Fatalf("explicit v1 must stay on raw fusion: %s", data)
+	}
+
+	// Explicit fusion=raw on v2 disables the rrf default.
+	status, data = env.do(t, http.MethodGet, "/api/search/hybrid?q=%E9%A2%84%E7%AE%97&retrieval_version=v2&fusion=raw", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("daily explicit raw failed: %d %s", status, data)
+	}
+	if _, ok := hybridTrace(t, data)["fusion"]; ok {
+		t.Fatalf("explicit fusion=raw must suppress the rrf default: %s", data)
+	}
+
+	// Explicit rrf on a plain v2 query is honored.
+	status, data = env.do(t, http.MethodGet, "/api/search/hybrid?q=%E9%A2%84%E7%AE%97&retrieval_version=v2&fusion=rrf", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("explicit rrf failed: %d %s", status, data)
+	}
+	if hybridTrace(t, data)["fusion"] != "rrf" {
+		t.Fatalf("explicit fusion=rrf missing from trace: %s", data)
+	}
+
+	for _, bad := range []string{
+		"retrieval_version=v1&fusion=rrf",
+		"retrieval_version=v3&fusion=rrf",
+		"retrieval_version=v2&topic_id=topic:web&fusion=rrf",
+		"retrieval_version=v2&fusion=weighted",
+	} {
+		status, data = env.do(t, http.MethodGet, "/api/search/hybrid?q=%E9%A2%84%E7%AE%97&"+bad, "", nil)
+		if status != http.StatusBadRequest {
+			t.Fatalf("fusion %q: got %d want 400 (%s)", bad, status, data)
+		}
+		if e := decodeError(t, data); e.Code != app.CodeValidationFailed {
+			t.Fatalf("fusion %q: unexpected code %q", bad, e.Code)
+		}
+	}
+}
+
+// TestHybridNonDailyDefaultUnchanged pins that a normal deployment keeps the
+// v1/raw default and the fusion parameter is purely opt-in; the default
+// response JSON carries no retrieval_ranks or trace fusion.
+func TestHybridNonDailyDefaultUnchanged(t *testing.T) {
+	env := newTestEnv(t, "")
+
+	status, data := env.do(t, http.MethodGet, "/api/search/hybrid?q=%E9%A2%84%E7%AE%97&mode=lexical", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("legacy hybrid failed: %d %s", status, data)
+	}
+	if hybridHasFusion(t, data) || strings.Contains(string(data), "retrieval_ranks") {
+		t.Fatalf("legacy default must stay v1/raw without fusion fields: %s", data)
+	}
+
+	status, data = env.do(t, http.MethodGet, "/api/search/hybrid?q=%E9%A2%84%E7%AE%97&mode=lexical&retrieval_version=v2&fusion=rrf", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("legacy explicit rrf failed: %d %s", status, data)
+	}
+	if hybridTrace(t, data)["fusion"] != "rrf" {
+		t.Fatalf("legacy explicit rrf missing from trace: %s", data)
+	}
+}
+
+// TestCapabilitiesDailySearchJSON pins the capabilities surface a daily
+// deployment serves: the new retrieval fields appear only under daily mode.
+func TestCapabilitiesDailySearchJSON(t *testing.T) {
+	env := newTestEnv(t, "")
+	status, data := env.do(t, http.MethodGet, "/api/capabilities", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("capabilities failed: %d %s", status, data)
+	}
+	var caps struct {
+		Retrieval map[string]any `json:"retrieval"`
+	}
+	if err := json.Unmarshal(data, &caps); err != nil {
+		t.Fatal(err)
+	}
+	if caps.Retrieval["default_version"] != "v1" || caps.Retrieval["daily_search"] != nil || caps.Retrieval["default_fusion"] != nil {
+		t.Fatalf("normal retrieval caps = %v, want v1 without daily fields", caps.Retrieval)
+	}
+
+	env = newDailyTestEnv(t)
+	status, data = env.do(t, http.MethodGet, "/api/capabilities", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("daily capabilities failed: %d %s", status, data)
+	}
+	if err := json.Unmarshal(data, &caps); err != nil {
+		t.Fatal(err)
+	}
+	if caps.Retrieval["default_version"] != "v2" || caps.Retrieval["daily_search"] != true || caps.Retrieval["default_fusion"] != "rrf" {
+		t.Fatalf("daily retrieval caps = %v, want v2/daily_search/default_fusion", caps.Retrieval)
 	}
 }

@@ -62,6 +62,36 @@ export MEMORY_PROFILE_PASSWORD='迁移后 profile 的本地强密码'
 - 托管目录之外的云端副本、手工导出和用户自管备份需另行清理。恢复 profile 时，`context-backup restore` 要求以停写且包含最新永久遗忘状态的可信 profile 根目录校验归档，拒绝早于遗忘屏障的备份。 [备份与恢复](productization/deployment.md#恢复)
 - Web profile 选择器支持整体永久删除：在当前 profile 的登录界面调用 `POST /api/profiles/retire`，提交 profile 名称、同名确认和当前密码。删除先持久化 fence 并撤销会话，再清理本地 SQLite、事件库及托管目录；响应 `pending` 表示仍被 fence 阻止访问，可用同名和密码重试，只有 `complete` 表示托管清理已完成。已退休名称不能重新创建。不要通过重建旧 profile 或还原备份规避。
 
+## 日常检索与归纳
+
+Web 可通过 `--daily-search` 或 `local-start.sh` 的 `DAILY_SEARCH=1` 显式启用日常检索默认：混合检索、v2、RRF。该选项要求 `semantic-provider=openai`，不能用 hash/off 冒充真实语义。先启动本机 Qwen embedding 服务，并对同一 Profile 执行索引；索引为空时查询会如实报告缺口。
+
+已有本机 embedding 服务时，配置示例为：
+
+```sh
+export EMBED_PROVIDER=local
+export EMBED_ENDPOINT=http://127.0.0.1:8790/v1/embeddings
+export EMBED_MODEL=Qwen/Qwen3-Embedding-0.6B
+export EMBED_DIMS=1024
+export EMBED_KEY_ENV=
+export SEMANTIC_PROVIDER=openai
+export SEMANTIC_ENDPOINT="$EMBED_ENDPOINT"
+export SEMANTIC_MODEL="$EMBED_MODEL"
+export SEMANTIC_DIMS="$EMBED_DIMS"
+export SEMANTIC_KEY_ENV=
+export SEMANTIC_INPUT_TYPE=1
+export DAILY_SEARCH=1
+bin/context-embed --profile home --profiles-root ./data/profiles \
+  --provider openai --model-url "$EMBED_ENDPOINT" --model "$EMBED_MODEL" --dims "$EMBED_DIMS"
+scripts/local-start.sh home
+```
+
+Profile 密码仍由当前进程的 `MEMORY_PROFILE_PASSWORD` 提供。启用前按部署指南停写备份；索引命令使用现有迁移 runner 升级数据库，真实 embedding 只写入该 Profile。字面搜索仍可用页面开关选择，`hybrid=0` 会保留明确关闭的选择；显式 v1/v3 URL 继续优先。带 topic 筛选的 v2 搜索自动改用 raw 融合以保持硬范围约束；显式 HTTP `fusion=rrf` 的非法组合仍返回错误。
+
+手动跨会话归纳还需要可用 worker。可设置 `CONSOLIDATE_PI_PROVIDER` 为 Pi 中已有的 provider 名称、`CONSOLIDATE_MODEL` 为该 provider 已列出的模型，再启动 `local-start.sh`。可选 `CONSOLIDATE_PI_MODELS_FILE` 指定配置文件；worker 对应 flags 为 `--consolidate-pi-provider` / `--consolidate-pi-models-file`。选择 Pi 配置会启用真实归纳生成器，不能同时混用显式端点/密钥设置；密钥命令不会被执行。既有 `CONSOLIDATE_PROVIDER/ENDPOINT/MODEL/KEY_ENV/TIMEOUT` 配置入口仍可使用。
+
+归纳注册、手动生成与每个范围的自动维护继续沿用当次同意门控。只设置模型不会自动建立范围或开启自动维护。迁入日常库前应检查历史队列；`WORKER_STAGES=embed,consolidate` 可让该实例只维护索引和归纳，保留尚未处理的旧提炼任务，后续按需恢复完整 stages。
+
 ## 检索及验证边界
 
 精确 SQLite 检索是默认路径。可选纯 Go HNSW sidecar 属实验功能，必须通过 `--semantic-index` 显式启用；sidecar 可重建，SQLite 仍是事实源。构建配置/程序不能仅凭一次查询的速度判断 ANN 合格：设计门槛为 exact-oracle recall@10 ≥ .95、recall@40 ≥ .98。见 [`local-v2-retrieval.json`](local-v2-retrieval.json) 和 [`local-v2-retrieval.md`](local-v2-retrieval.md)：100k 的一组设置 recall@10=.735、@40=.633，未过门槛；另一设置只在 10k 得到 1.0；1m ANN 结果未完成。因此不能声称规模 ANN 已达标。报告中的向量算法测量是**内存中合成向量**，不包括 SQLite 过滤、权威状态复核、sidecar 加载、profile 生命周期或端到端 MCP 延迟；全链路性能未知，勿据此承诺响应时间。exact SQLite 查询仍可用且为默认。

@@ -65,11 +65,13 @@ func run() error {
 	generatorTemperature := flag.Float64("generator-temperature", -1, "sampling temperature sent to the generator; negative = omit the field from the request")
 	generatorKeyEnv := flag.String("generator-key-env", "GENERATOR_API_KEY", "environment variable holding the generator API key")
 	generatorTimeout := flag.Duration("generator-timeout", 180*time.Second, "HTTP timeout for the openai generator")
-	consolidateGenerator := flag.String("consolidate-generator", "off", "cross-session consolidation generator: off|synthetic|openai; off disables consolidation maintenance and enqueueing")
-	consolidateURL := flag.String("consolidate-url", "", "OpenAI-compatible chat completions endpoint used by the openai consolidation generator")
-	consolidateModel := flag.String("consolidate-model", "glm-5.3-flash", "consolidation model name recorded on proposed summaries")
-	consolidateKeyEnv := flag.String("consolidate-key-env", "CONSOLIDATE_API_KEY", "environment variable holding the consolidation API key")
+	consolidateGenerator := flag.String("consolidate-generator", "off", "cross-session consolidation generator: off|synthetic|openai; off disables consolidation maintenance and enqueueing; mutually exclusive with --consolidate-pi-provider")
+	consolidateURL := flag.String("consolidate-url", "", "OpenAI-compatible chat completions endpoint used by the openai consolidation generator; mutually exclusive with --consolidate-pi-provider")
+	consolidateModel := flag.String("consolidate-model", "glm-5.3-flash", "consolidation model name recorded on proposed summaries; with --consolidate-pi-provider this selects the model from the Pi config")
+	consolidateKeyEnv := flag.String("consolidate-key-env", "CONSOLIDATE_API_KEY", "environment variable holding the consolidation API key; mutually exclusive with --consolidate-pi-provider when explicitly set")
 	consolidateTimeout := flag.Duration("consolidate-timeout", 60*time.Second, "HTTP timeout for the openai consolidation generator")
+	consolidatePiProvider := flag.String("consolidate-pi-provider", "", "explicit Pi provider from models.json enabling real OpenAI-compatible consolidation via --consolidate-model; never executes key commands; mutually exclusive with --consolidate-url, --consolidate-key-env and --consolidate-generator")
+	consolidatePiModels := flag.String("consolidate-pi-models-file", "", "Pi models.json path (only read with --consolidate-pi-provider)")
 	curatorCommand := flag.String("curator-command", "", "shell command running one curation pass; it must write proposals to $CONTEXT_PROPOSALS and may read $CONTEXT_DB. Empty completes curate jobs as skipped")
 	curatorTimeout := flag.Duration("curator-timeout", 15*time.Minute, "timeout for one curator command run")
 	curatorModel := flag.String("curator-model", "curator", "model identifier recorded on memory links written by the curate stage")
@@ -161,14 +163,23 @@ func run() error {
 		return err
 	}
 
-	consolidateGen, err := buildConsolidateGenerator(*consolidateGenerator, *consolidateURL, *consolidateModel, *consolidateKeyEnv, *consolidateTimeout)
+	explicitFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { explicitFlags[f.Name] = true })
+	consolidateGen, consolidateChoice, err := buildConsolidateGeneratorFromFlags(consolidateOptions{
+		generator:    *consolidateGenerator,
+		url:          *consolidateURL,
+		model:        *consolidateModel,
+		keyEnv:       *consolidateKeyEnv,
+		timeout:      *consolidateTimeout,
+		piProvider:   *consolidatePiProvider,
+		piModelsFile: *consolidatePiModels,
+	}, explicitFlags)
 	if err != nil {
 		return err
 	}
 
 	executorName := strings.ToLower(strings.TrimSpace(*executor))
 	generatorChoice := strings.ToLower(strings.TrimSpace(*generatorName))
-	consolidateChoice := strings.ToLower(strings.TrimSpace(*consolidateGenerator))
 	if err := validateRealMode(executorName, generatorChoice, consolidateChoice, *allowSynthetic); err != nil {
 		return err
 	}
@@ -542,6 +553,60 @@ func buildGenerator(name, endpoint, model, keyEnv string, temperature *float64, 
 	default:
 		return nil, fmt.Errorf("unknown generator %q (want off, synthetic or openai)", name)
 	}
+}
+
+// consolidateOptions carries the raw flag values that select the
+// cross-session consolidation generator. piProvider/piModelsFile are the new
+// Pi models.json path; explicit marks which flags the user actually set, so
+// the default key-env name is not treated as a deliberate setting.
+type consolidateOptions struct {
+	generator    string
+	url          string
+	model        string
+	keyEnv       string
+	timeout      time.Duration
+	piProvider   string
+	piModelsFile string
+}
+
+// buildConsolidateGeneratorFromFlags selects the cross-session consolidation
+// generator. It is independent of the candidate generator so consolidation
+// can stay off while extraction runs, but reuses the same provider shapes:
+// "off" (or empty) returns nil and disables both consolidation enqueueing and
+// automatic maintenance. An explicit Pi provider resolves a real
+// OpenAI-compatible generator from the local Pi models.json via
+// generate.LoadPiChatConfig using --consolidate-model; it is mutually
+// exclusive with explicitly set --consolidate-generator, --consolidate-url
+// and --consolidate-key-env, and never reads the Pi config when not selected.
+// The second return value is the effective generator choice for
+// validateRealMode ("openai" for the Pi path).
+func buildConsolidateGeneratorFromFlags(o consolidateOptions, explicit map[string]bool) (consolidate.Generator, string, error) {
+	if strings.TrimSpace(o.piProvider) != "" {
+		if explicit != nil && explicit["consolidate-generator"] {
+			return nil, "", errors.New("--consolidate-generator is mutually exclusive with --consolidate-pi-provider")
+		}
+		if explicit != nil && explicit["consolidate-url"] {
+			return nil, "", errors.New("--consolidate-url is mutually exclusive with --consolidate-pi-provider")
+		}
+		if explicit != nil && explicit["consolidate-key-env"] {
+			return nil, "", errors.New("--consolidate-key-env is mutually exclusive with --consolidate-pi-provider")
+		}
+		cfg, err := generate.LoadPiChatConfig(o.piModelsFile, o.piProvider, o.model)
+		if err != nil {
+			return nil, "", fmt.Errorf("--consolidate-pi-provider: %v", err)
+		}
+		cfg.HTTPClient = &http.Client{Timeout: o.timeout}
+		return &consolidate.OpenAICompat{Config: cfg}, "openai", nil
+	}
+	if strings.TrimSpace(o.piModelsFile) != "" {
+		return nil, "", fmt.Errorf("--consolidate-pi-models-file requires an explicit --consolidate-pi-provider")
+	}
+	gen, err := buildConsolidateGenerator(o.generator, o.url, o.model, o.keyEnv, o.timeout)
+	if err != nil {
+		return nil, "", err
+	}
+	choice := strings.ToLower(strings.TrimSpace(o.generator))
+	return gen, choice, nil
 }
 
 // buildConsolidateGenerator selects the cross-session consolidation generator

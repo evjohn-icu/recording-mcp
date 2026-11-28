@@ -40,10 +40,17 @@ type ConsolidationsCapability struct {
 }
 
 // RetrievalCapability reports which retrieval versions can be selected. The
-// default never changes: v2 requires an explicit retrieval_version=v2.
+// default stays v1 unless daily search is enabled at startup: even then v2
+// only becomes the default through the daily profile, never silently.
 type RetrievalCapability struct {
 	DefaultVersion string `json:"default_version"`
-	V2Available    bool   `json:"v2_available"`
+	// DailySearch reports the startup --daily-search profile: hybrid search
+	// defaults to v2 with rrf fusion unless the caller constrains the query.
+	DailySearch bool `json:"daily_search,omitempty"`
+	// DefaultFusion is only set under the daily profile ("rrf"); it names the
+	// fusion the web layer applies when the request omits fusion.
+	DefaultFusion string `json:"default_fusion,omitempty"`
+	V2Available   bool   `json:"v2_available"`
 	// V3Available reports an experimentally configured admission policy. It
 	// never changes the default version.
 	V3Available bool `json:"v3_available"`
@@ -79,15 +86,21 @@ const MaxUploadBytes int64 = 2 << 30
 // Capabilities derives the answer from the configured ASR provider and the
 // fresh worker heartbeats.
 func (s *Service) Capabilities(ctx context.Context) (Capabilities, error) {
+	retrieval := RetrievalCapability{
+		DefaultVersion: "v1",
+		V2Available:    true,
+		V3Available: s.AdmissionPolicy != nil && s.AdmissionPolicy.Validate(false) == nil &&
+			s.CandidateAssessor != nil && s.Semantic != nil && s.AdmissionPolicy.MatchesIdentity(s.Semantic.Describe()),
+	}
+	if s.DailySearch {
+		retrieval.DefaultVersion = "v2"
+		retrieval.DailySearch = true
+		retrieval.DefaultFusion = "rrf"
+	}
 	out := Capabilities{
-		Version: "beta",
-		Retrieval: RetrievalCapability{
-			DefaultVersion: "v1",
-			V2Available:    true,
-			V3Available: s.AdmissionPolicy != nil && s.AdmissionPolicy.Validate(false) == nil &&
-				s.CandidateAssessor != nil && s.Semantic != nil && s.AdmissionPolicy.MatchesIdentity(s.Semantic.Describe()),
-		},
-		Limits: Limits{UploadBytes: MaxUploadBytes},
+		Version:   "beta",
+		Retrieval: retrieval,
+		Limits:    Limits{UploadBytes: MaxUploadBytes},
 	}
 	provider := strings.TrimSpace(s.ASRProvider)
 	out.ASR.Provider = provider

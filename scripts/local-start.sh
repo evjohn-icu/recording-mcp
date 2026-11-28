@@ -37,20 +37,26 @@ case "$EMBED_PROVIDER_ARG" in local) EMBED_PROVIDER_ARG=openai ;; esac
 SEMANTIC_PROVIDER_ARG=${SEMANTIC_PROVIDER:-${EMBED_PROVIDER:-hash}}
 case "$SEMANTIC_PROVIDER_ARG" in local) SEMANTIC_PROVIDER_ARG=openai ;; esac
 WORKER_ARGS=(--profile "$PROFILE" --profiles-root "$PROFILES_ROOT" --generator "${GENERATOR_PROVIDER:-off}" --embed-provider "$EMBED_PROVIDER_ARG" --asr-provider "${ASR_PROVIDER:-off}")
+if [ -n "${WORKER_STAGES:-}" ]; then WORKER_ARGS+=(--stages "$WORKER_STAGES"); fi
 if [ -n "${GENERATOR_ENDPOINT:-}" ]; then WORKER_ARGS+=(--generator-url "$GENERATOR_ENDPOINT"); fi
 if [ -n "${GENERATOR_MODEL:-}" ]; then WORKER_ARGS+=(--generator-model "$GENERATOR_MODEL"); fi
 if [ -n "${GENERATOR_KEY_ENV:-}" ]; then WORKER_ARGS+=(--generator-key-env "$GENERATOR_KEY_ENV"); fi
-# Cross-session consolidation stays off unless CONSOLIDATE_PROVIDER selects a
-# generator; secrets ride the worker's --consolidate-key-env mechanism.
-WORKER_ARGS+=(--consolidate-generator "${CONSOLIDATE_PROVIDER:-off}")
+# A selected Pi provider enables consolidation without an explicit generator
+# flag; explicit generator/endpoint/key settings keep the worker's conflict checks.
+if [ -z "${CONSOLIDATE_PI_PROVIDER:-}" ] || [ -n "${CONSOLIDATE_PROVIDER+x}" ]; then
+  WORKER_ARGS+=(--consolidate-generator "${CONSOLIDATE_PROVIDER:-off}")
+fi
 if [ -n "${CONSOLIDATE_ENDPOINT:-}" ]; then WORKER_ARGS+=(--consolidate-url "$CONSOLIDATE_ENDPOINT"); fi
 if [ -n "${CONSOLIDATE_MODEL:-}" ]; then WORKER_ARGS+=(--consolidate-model "$CONSOLIDATE_MODEL"); fi
 if [ -n "${CONSOLIDATE_KEY_ENV:-}" ]; then WORKER_ARGS+=(--consolidate-key-env "$CONSOLIDATE_KEY_ENV"); fi
 if [ -n "${CONSOLIDATE_TIMEOUT:-}" ]; then WORKER_ARGS+=(--consolidate-timeout "$CONSOLIDATE_TIMEOUT"); fi
+if [ -n "${CONSOLIDATE_PI_PROVIDER:-}" ]; then WORKER_ARGS+=(--consolidate-pi-provider "$CONSOLIDATE_PI_PROVIDER"); fi
+if [ -n "${CONSOLIDATE_PI_MODELS_FILE:-}" ]; then WORKER_ARGS+=(--consolidate-pi-models-file "$CONSOLIDATE_PI_MODELS_FILE"); fi
 # ALLOW_SYNTHETIC=1 is the single demo-only opt-in for synthetic generators
 # (placeholder candidates and placeholder consolidation summaries).
 if [ "${ALLOW_SYNTHETIC:-}" = 1 ]; then WORKER_ARGS+=(--allow-synthetic); fi
 WEB_ARGS=(--profile "$PROFILE" --profiles-root "$PROFILES_ROOT" --addr "127.0.0.1:$PORT" --web-dir "$ROOT/web/dist" --semantic-provider "$SEMANTIC_PROVIDER_ARG" --asr-provider "${ASR_PROVIDER:-off}")
+if [ "${DAILY_SEARCH:-}" = 1 ]; then WEB_ARGS+=(--daily-search); fi
 for value in EMBED_ENDPOINT EMBED_MODEL EMBED_DIMS; do
   if [ -n "${!value:-}" ]; then
     flag=${value,,}; flag=${flag//_/-}

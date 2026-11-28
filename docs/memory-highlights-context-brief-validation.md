@@ -326,3 +326,26 @@ Qwen+RRF 将 3 个 raw 前 12 条未命中的目标带到第 3、2、1 位；剩
 
 本轮实际执行 `make spec-validate`：17 项通过、0 失败；297 个场景的映射结构有效，3 项明确保留为待执行自动检查，映射不证明覆盖充分或测试先后。README 的 32 个本地文档链接及锚点检查通过。本轮未重复此前已记录的 Go 全套、Web 构建或浏览器检查。
 
+
+## 日常接入（2026-11-28）
+
+本轮经用户明确要求，把能力接入既有日常 Profile。先停写创建完整 Profile 归档，归档置于受管备份目录、权限 0600；再由现有 `context-embed` / migration runner 将主库从 v17 升到 v26，为 7233 turns 与 6176 notes 建立完整 13409 项本机 Qwen 索引。旧的 705 个 extract 队列任务保留；日常 worker 显式运行 `embed,consolidate`，未消费历史提炼任务。
+
+新增 `context-web --daily-search` 与 `local-start.sh DAILY_SEARCH=1`，只在显式配置真实 embedding 时启用。该部署的 capabilities 宣告 v2/RRF，Web 缺省使用混合检索；普通部署和 MCP 仍保持原默认。主题筛选、切换 v1/v3 和 `hybrid=0` 不携带不合法 RRF 组合，HTTP 显式非法请求仍返回 400。浏览器中明确关闭混合后刷新仍关闭。
+
+归纳 worker 可经显式 `--consolidate-pi-provider` / `--consolidate-pi-models-file` 复用既有模型；简报润色使用同一个安全配置解析器，日常服务未启用独立润色。模型密钥未写入仓库、unit 或命令行；不执行命令型密钥。注册和每个范围的自动维护未自动建立或开启。
+
+实际执行与结果：
+
+- `go test -race -count=1 ./internal/generate ./internal/app ./internal/web ./cmd/context-web ./cmd/context-worker -timeout 180s` 首轮发现新增测试的变量作用域和充分性 JSON 类型错误；修正后 `./internal/web ./cmd/context-worker` 回归中又发现错误路径附带返回值的无关断言，已改为验证缺少 provider 时不会读取不存在的配置文件。`./internal/generate`、`./internal/app`、`./cmd/context-web` 首轮通过，`./internal/web` 后续通过，`./cmd/context-worker` 其余 40 项及修正后的专项均通过。未把首轮失败写成整条命令通过。
+- `go build -o bin/context-web ./cmd/context-web` 与 `go build -o bin/context-worker ./cmd/context-worker` 通过。
+- `node --test web/src/api/retrieval-version.test.mjs` 最终 13 项通过；新增显式 RRF URL 与 topic/v1/v3/关闭混合的交叉回归先失败，修正解析优先级后通过。`npm --prefix web run typecheck`、`npm --prefix web run build`、`bash -n scripts/local-start.sh`、`python3 -m unittest scripts.test_local_start -v`（6 项）通过。
+- `make spec-validate`：17 项通过，297 个场景的映射结构有效；既有 3 个 pending 自动检查保持如实记录。用户级 systemd units 校验通过，运行文档 40 个本地链接/锚点有效。
+- 在独立临时合成 Profile 上以真实本机 Qwen 和保存的真实归纳模型运行浏览器：9 项通过、页面错误 0。覆盖裸搜索默认 v2/RRF、真实索引参与、topic 筛选修正陈旧 RRF URL、显式 v1/v3、关闭混合后刷新、生成同意门控，以及保存的 Pi 模型产生 1 条 proposed 摘要且自动维护仍关闭。截图仅含合成资料。
+
+用户级日常服务通过 `recording-mcp-worldline.service` 管理 Web/worker，并随用户登录启动本机 embedding 服务；仅监听 loopback。embedding 使用项目共享 GPU 锁。模型服务是弱依赖，故障时保留 Web 字面检索和来源读取；没有把检索模型故障扩大为整个 Web 不可用。该锁只能协调使用相同锁的项目进程，不能约束独立的第三方 GPU 服务。
+
+实际主 Profile 的已认证 HTTP 搜索返回 RRF、64 条语义候选和 20 个预算内结果。`trace.semantic.indexed` 在当前实现表示本次查询命中数，不是全库索引行数；全库 13409 项由数据库独立核对。未配置 decision reranker / evidence assessor，结果仍明确标记 degraded，不声称完整模型链路或充分性已验收。日常服务不自动开启 ASR 上传或历史候选提炼。
+
+真实日常 Profile 已通过浏览器登录，搜索页默认混合/v2、跨会话归纳面板可见、页面错误 0，未保存私人页面截图。Web 8788、worker 8789、embedding 8790 三个健康端点均返回 200；实时能力报告归纳可用。主库注册数仍为 0，未代用户建立范围、发送真实来源做归纳或开启自动维护。
+
