@@ -256,20 +256,19 @@ make build
 # pipeline 执行器处理一次（默认 --executor pipeline）
 ./bin/context-worker --db ./data/context-memory.db --once
 
-# 判断服务（二选一）：真实 Decision 2.0 服务（本机默认 127.0.0.1:8765）已可运行；
-# 离线/CI 可用同契约的确定性沙盒参考实现（默认 127.0.0.1:8799，避开真服务端口；
-# weights_version 如实标注为 sandbox）
+# 判断服务：以下示例启动离线/CI 确定性沙盒，weights_version 如实标注为 sandbox。
+# 如改用实际运行在 127.0.0.1:8765 的真实 Decision 服务，需同时修改下方 worker 的 URL。
 ./bin/context-decision --addr 127.0.0.1:8799
 
-# shadow 决策执行器：调用本地 Decision 服务并记录判断，
-# 同时用默认合成生成器产出候选并入队 publish 任务
+# 可选决策评估：连接上面的 8799 沙盒并记录判断。
+# generator 默认 off：记录处理覆盖，不产候选，也不入队候选发布；这里显式写出 off。
 ./bin/context-worker --db ./data/context-memory.db \
-  --executor pipeline --decision-url http://127.0.0.1:8765/v1/systemone \
-  --decision-model jev-style-2b-v2
+  --executor pipeline --decision-url http://127.0.0.1:8799/v1/systemone \
+  --decision-model jev-style-2b-v2 --generator off
 
-# openai 兼容生成器：候选由 Agent Plan 的远程模型生成
+# openai 兼容生成器：显式开启远程候选生成，Decision 仍连接上面的 8799 沙盒
 ./bin/context-worker --db ./data/context-memory.db \
-  --executor pipeline --decision-url http://127.0.0.1:8765/v1/systemone \
+  --executor pipeline --decision-url http://127.0.0.1:8799/v1/systemone \
   --generator openai --generator-url https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions \
   --generator-model glm-5.3-flash --generator-key-env VOLC_API_KEY
 

@@ -110,7 +110,7 @@ token 只可交换一次、10 分钟有效。不要把 `--addr` 改成公网地�
 
 ### 本地 v2：独立资料库、纠错与遗忘
 
-支持密码保护的独立本地 profile、转写版本纠错、说话人复核、事实时间历史，以及带重同步屏障的本地永久遗忘。Go + SQLite 与现有 MCP 保持兼容，精确检索仍为默认。
+支持密码保护的独立本地 profile、转写版本纠错、说话人复核、事实时间历史，以及带重同步屏障的本地永久遗忘。Go + SQLite 与现有 MCP 保持兼容。普通 Web 默认字面检索；显式日常模式默认 hybrid/v2/RRF，语义分支的 exact/ANN 后端配置见下文。
 
 启动与旧数据库迁入见 [本地 v2 使用说明](docs/local-v2.md)；测试、浏览器验证、性能门槛及未完成项见 [交付验证记录](docs/local-v2-verification.md)。实验 ANN 未达到百万规模验收门槛，本地 profile 也不等于远程多租户或磁盘加密。
 
@@ -127,7 +127,7 @@ scripts/local-start.sh home
 
 `scripts/local-start.sh PROFILE [port] [profiles-root]` 默认只监听 `127.0.0.1:8788`；profile 数据默认位于 `data/profiles/`，也可通过 `RECORDING_PROFILES_ROOT` 或第三个参数指定根目录。生成器默认关闭，因此不会生成新的 AI 摘要或候选；需要时通过 `GENERATOR_PROVIDER`、`GENERATOR_ENDPOINT`、`GENERATOR_MODEL` 和 `GENERATOR_KEY_ENV` 显式配置，密钥值留在对应环境变量中。可选的 Worldline 决策端点使用 `WORLDLINE_DECISION_URL` 和 `WORLDLINE_DECISION_MODEL`。脚本不会自动提供或启用外部模型服务；事件数据库始终使用 profile 自己管理的路径。
 
-录音详情页可标记重点并添加备注；导航“上下文简报”可按人物、主题、会话或显式项目来源生成确定性简报。来源修订会使重点需要重新关联，关注标签不代表事实确认。操作、应用契约及 v19 升级见 [记忆重点与上下文简报](docs/memory-highlights-context-brief.md)。
+录音详情页可标记重点并添加备注；导航“上下文简报”可按人物、主题、会话或显式项目来源生成确定性简报。来源修订会使重点需要重新关联，关注标签不代表事实确认。操作、应用契约及当前 v26 升级见 [记忆重点与上下文简报](docs/memory-highlights-context-brief.md)。
 
 跨会话归纳（实验）在同一简报页使用：把显式范围注册为归纳来源后可“生成归纳”入队，或在当次勾选同意后开启自动维护。每条摘要均为 `proposed` 并只引用注册范围内的封闭条目，必须覆盖至少两个不同会话。影响该范围的来源变化会隐藏旧正文；只有自动维护已开启且 worker 可用时才自动重算，否则需手动生成。遗忘按精确来源清除正文与任务。worker 的归纳配置独立于候选抽取：`CONSOLIDATE_PROVIDER/ENDPOINT/MODEL/KEY_ENV/TIMEOUT`（对应 `--consolidate-generator off|synthetic|openai` 等 flags，默认 off）。MCP 提供 `list_consolidations` 只读工具。规则、API 与同意门控见 [记忆重点与上下文简报](docs/memory-highlights-context-brief.md#跨会话归纳)，真实试用与浏览器验证见 [验证记录](docs/memory-highlights-context-brief-validation.md)。
 
