@@ -355,3 +355,11 @@ Qwen+RRF 将 3 个 raw 前 12 条未命中的目标带到第 3、2、1 位；剩
 `scripts.test_local_start` 补充 Pi 选择时省略隐式 generator flag、显式 generator 仍交 worker 冲突校验、指定 stages 只传 worker、日常开关只传 Web 的回归，并隔离宿主的模型和阶段变量。向测试进程故意注入冲突的 `DAILY_SEARCH` / `WORKER_STAGES` / embedding / consolidation 环境后运行 `python3 -m unittest scripts.test_local_start -v`，10 项通过；全部使用临时合成程序和配置。
 
 日常私有环境显式固定 Pi models.json 路径，服务重启成功。对实际进程参数核验：worker 使用该固定路径和 `embed,consolidate`；embedding 使用共享 GPU 锁。已认证能力仍宣告日常检索，归纳心跳 enabled/available 均为 1，注册数仍为 0。未新增模型调用或自动维护范围。
+
+### 运行文档全面同步（2026-11-28）
+
+本轮仅同步文档及环境样例，共 26 份 Markdown 与 `.env.example`：README、MCP/HTTP 契约入口、检索默认与融合、共享策展输入、世界线、归纳与 Pi 配置、本机/容器/GPU 部署及 v26 升级回滚。修正早期 Web“不支持转写纠错”、处理链路当前 v23、旧工具计数与索引口径；区分普通/MCP 默认与日常 Web、原生启动器变量与 Compose 实际转发能力。历史报告补充当前入口，原始指标、FAIL/NOT_RUN 与未完成计划不改写。
+
+实际执行：Eval 临时校验器检查上述 26 份 Markdown 的本地链接与标题锚点，首次发现部署文档中的两处跨目录路径错误，修正后 170 个链接/锚点全部有效；`bash -n .env.example` 退出 0；`make spec-validate` 退出 0，OpenSpec 17 项通过、297 个场景映射结构有效。原有 requirement 长度警告及 CE04-A3-07、CE04-C3-07、workflow.no-tdd-inference 三个 pending 自动检查仍保留。映射不证明覆盖质量、执行或测试先行。
+
+未运行 Go/Web 测试、构建、浏览器或真实模型；未访问 Profile、私人录音或密钥，未更改运行服务、冻结 ingest-v1、默认检索行为及自动维护范围。

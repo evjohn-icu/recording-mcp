@@ -20,7 +20,7 @@
 
 语义分析保留时间相邻、跨会话及主体一致的原基线，在总预算中固定预留16个异名补充对：最多8个有已知提及时间的近期事实锚点，每锚点最多2对。补充复用策展的词法评分，可使用同 profile 已配置真实 embedding；hash/off 仅用词法。补充服务故障记录 `semantic_candidate_status=degraded` 并保留基线。同步预算128；持久冻结上限10000，未截断总数超过10000时拒绝。未用完的补充名额按原基线顺序回填，真实遗漏记入 `semantic_truncated`。
 
-异名对使用独立 `worldline-semantic-cross-topic-v1` rubric/cache，原同名基线继续 v2。标题不同本身不代表无关，相同时间以entry ID稳定排列，不推断现实先后。一个 entry 的 `semantic_suggestions` 数组可同时显示多个候选对；每条建议按自己的 suggestion ID 复核，更新事件只取代同 pair 的旧建议，待复核数量逐建议计数。跨线程早期来源通过原对话链接和证据展示。
+异名对使用独立 `worldline-semantic-cross-topic-v1` rubric/cache，原同名基线继续 v2。标题不同本身不代表无关，相同时间以entry ID稳定排列，不推断现实先后。补充候选只是扩大召回范围的提议：引用可能不完美、候选集可能含噪声，这正是默认界限——它们全部是待人工复核的 `review_required` 建议，不作为质量门禁，也不因候选有噪声而改变基线行为。一个 entry 的 `semantic_suggestions` 数组可同时显示多个候选对；每条建议按自己的 suggestion ID 复核，更新事件只取代同 pair 的旧建议，待复核数量逐建议计数。跨线程早期来源通过原对话链接和证据展示。
 
 ## 数据与回退
 
@@ -96,7 +96,7 @@ unset MEMORY_PROFILE_PASSWORD
 
 每条语义关系建议都有独立的 suggestion ID、来源 claim、turn/revision、model、weights 和 rubric 版本。复核记录支持接受、拒绝、证据不足和重新打开；这些操作只改变复核状态，不会把关系建议转成事实。列表中的待复核计数跟随最新状态。相同 request ID 的原请求可安全重试；不同内容复用 request ID 会冲突。复核提交遇到版本冲突时保留决定，取回当前来源摘要和证据供对照后再重试。
 
-`POST /api/worldline/analysis` 将固定的来源对和版本引用写入现有 processing 队列，`GET /api/worldline/analysis/{job_id}` 返回状态及进度。worker 只读取本次启动时解析好的 profile event-plane 路径，拒绝 payload 中不匹配的 profile scope。profile worker 默认启用 Worldline stage；legacy 数据库必须显式配置 `--worldline-events-db` 后才能领取该 stage。决策 endpoint 只接受 loopback HTTP，不使用代理或重定向。原有同步 `POST /api/worldline/generate` 保留用于兼容。
+`POST /api/worldline/analysis` 将固定的来源对和版本引用写入现有 processing 队列，`GET /api/worldline/analysis/{job_id}` 返回状态及进度。worker 只读取本次启动时解析好的 profile event-plane 路径，拒绝 payload 中不匹配的 profile scope。profile worker 默认启用 Worldline stage；legacy 数据库必须显式配置 `--worldline-events-db` 后才能领取该 stage。与 curate 一样，stage 是否实际执行取决于 worker 的 `--stages`：把 stages 限定为 `embed,consolidate`（例如本机当前服务的 `WORKER_STAGES=embed,consolidate`）时，worldline 分析任务会排队但不会被消费，语义候选生成与归纳不会自动运行；反之这两个 stage 在 stages 中也不代表世界线分析被启用。决策 endpoint 只接受 loopback HTTP，不使用代理或重定向。原有同步 `POST /api/worldline/generate` 保留用于兼容。
 
 分析以不超过 128 对、每批最多 45 秒执行；每对完成后先将带来源引用、speaker 快照、model/weights 与 rubric 的结果写入 event plane。worker 重启或 lease 重试后按来源、model、weights 和 rubric 命中已保存结果并继续未完成的尾部；source note、turn revision 或 speaker identity 已变化的对会跳过，不发布过期建议。队列 payload 保存 source snapshot、来源会话、turn/revision 和 note 版本，不保存转录文本。以上 Worldline 行为复用 event plane 与 processing queue，没有新增 Worldline 专用数据库表。
 

@@ -4,6 +4,8 @@
 
 本文为实施计划，新增的表、模块和工具均是拟议接口，不能当作现有能力。当前已实现能力以 [运行说明](context-layer-runtime.md) 和代码为准。领域草案见 [内部规范](specs/internal-context-0.1.md) 与 [MCP 规范](specs/context-mcp-0.1.md)。
 
+本计划保留最初的缺口与拟议接口，后续部分能力已经落地，不能将下面的“下一阶段”直接解释为当前待办。当前处理流水线、语义检索与修订失效见 [处理链路](processing.md)，本地 Profile、纠错和遗忘见 [本机使用说明](local-v2.md)，共享话题候选、RRF 与跨会话归纳的实现和质量边界见 [最新验证记录](memory-highlights-context-brief-validation.md)。实现这些原型能力不表示已兼容 Context Layer 0.1 草案。
+
 ## 当前基础与最需要补的部分
 
 现有链路是供应商响应 → Adapter → `asr-input/0.1` → SQLite 原话与来源附件 → `apply_annotations` → MCP 查询。已有重复输入校验、注释版本历史、原话证据引用和处理状态。

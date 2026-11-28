@@ -133,6 +133,8 @@ scripts/local-start.sh home
 
 日常部署可用 `DAILY_SEARCH=1` 显式启用 Web 的 v2＋RRF 默认搜索，需配置真实 embedding 并先为同一 Profile 建立索引。页面会读取服务端默认值，保留显式 URL 选择；主题筛选自动使用 raw 融合。归纳可通过 `CONSOLIDATE_PI_PROVIDER`、`CONSOLIDATE_MODEL` 复用 Pi 已保存的模型，密钥由 worker 在启动时读取。部署步骤见 [日常检索与归纳](docs/local-v2.md#日常检索与归纳)。
 
+当前 SQLite schema 为 v26。升级须停写并备份完整 Profile；v26 的清理 capability 会阻止旧二进制执行遗忘、抑制和退休。命令与回滚限制见 [部署与升级](docs/productization/deployment.md#升级)。当前工作站的用户级 Web/worker 与 embedding 服务操作见 [本机运行说明](docs/local-v2.md#日常检索与归纳)；仓库启动器不会自动安装这些 unit。
+
 ## 本机 GPU 一键启动（WSL2 + 本地 ASR）
 
 Windows 11 + WSL2 的受支持路径是宿主原生 web/worker + `.venv-asr`。先构建、拉取钉住模型，再预检：
@@ -230,7 +232,7 @@ Android 端构建与真机说明见 [docs/android.md](docs/android.md)；云端�
 - **已确认关联（confirmed link）**：人工复核通过的话题关联；它是复核裁决而非来源事实，可作为检索的排序分支。
 - **说话人投影（speaker projection）**：人工确认的 speaker binding 按（录音，转录修订）解析为 person id。
 - **ambient turn**：语音助手指令、广播、自助点餐提示等环境音，默认与对话内容隔离，仅在显式参数下可见。
-- **混合检索（hybrid retrieval）**：字面子串、向量相似、导航与已确认链接四个分支按固定权重融合，逐条携带 `retrieval_sources`。
+- **混合检索（hybrid retrieval）**：字面子串、向量相似、导航与已确认链接参与候选组装，默认按固定权重 raw 融合，逐条携带 `retrieval_sources`；显式 v2/RRF 仅融合字面与语义直接排名，导航/关联扩展仍按既有规则处理。日常 Web 可单独配置为默认 v2/RRF。
 - **上下文投影（context projection）**：读取时从当前证据推导 person/topic/commitment/preference/event 对象，带状态与冲突。intention/request/constraint 派生的对象一律为 `proposed`/`unconfirmed`——没有自动确认路径，消费方不得把 proposed 对象当作已确认事实。
 
 ## MCP 工具

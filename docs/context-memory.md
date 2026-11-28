@@ -8,7 +8,7 @@
 
 说话人的真实身份默认为未知。分片内相同的编号不能证明跨片或跨录音身份相同。缺少的时间保持为空，录音绝对时间不从文件名推断。上游 ASR 的分片末句可能略超分片结束位置；实验实现允许最多 5 毫秒的分片结束容差并保留原值，整段录音边界仍需合法。话题和摘要是对转写的解释，使用前应查看所引用的原话。
 
-下述旧 `import-conversation` 导入排除空白文字和已标记的重叠重复句，但不改写来源文件。记录以稳定 ID 保存；同一批来源重放不重复插入，同 ID 内容变化会报冲突。现在可通过 `apply_annotations` 修订派生记忆并保留历史；转写分片可通过 `supersedes_revision` 替换（旧修订保留为审计历史，其派生记忆标记 stale 并自动重算），详见 [运行说明](context-layer-runtime.md)。新的供应商无关输入与完整工具列表见 [运行说明](context-layer-runtime.md)。
+下述旧 `import-conversation` 导入排除空白文字和已标记的重叠重复句，但不改写来源文件。记录以稳定 ID 保存；同一批来源重放不重复插入，同 ID 内容变化会报冲突。`apply_annotations` 可修订派生记忆并保留历史；转写分片可通过 `supersedes_revision` 替换，Web 也支持带预期 revision 的完整 segment 纠错。旧修订保留为审计历史，其派生记忆标记 stale 并入队重算；是否执行取决于 worker 与阶段配置。供应商无关输入和完整工具列表见 [运行说明](context-layer-runtime.md)，Profile、纠错与遗忘操作见 [本机使用说明](local-v2.md)。
 
 ## 构建与导入
 
@@ -41,8 +41,17 @@ make build
 | `query_context` | 按关键词、话题、会话或局部说话人筛选；明确指定 `include_turns` 才检索原话 |
 | `get_conversation_context` | 查看一场沟通的记录，可显式包含原话并分页 |
 | `get_context_item` | 展开一条记录及其引用的原话证据 |
+| `build_context` | 有预算的上下文包；可显式选择 v2、融合策略与真实语义 provider，响应保留 trace、来源和降级信息 |
+| `get_current_context` | 从当前证据确定性投影人物、话题、承诺等对象及冲突；候选不会自动变为确认事实 |
+| `list_highlights` / `build_context_brief` | 当前 Profile 的记忆重点和显式范围确定性简报 |
+| `get_decision_trail` | 人工复核、历史候选及来源失效状态组成的决策轨迹 |
+| `list_consolidations` | 无 ID 返回归纳注册元数据；指定 ID 返回经过当前来源复核的单条 View，来源变化时隐藏旧正文 |
 
-各工具的精确输入由 MCP `tools/list` 公布。本实验使用 `limit` 和 `offset` 分页，不支持草案要求的快照游标、统一字节预算、双时间查询或状态推导。关键词检索是字面匹配；`build_context` 另有可选的语义召回分支（离线哈希嵌入器，默认需 `bin/context-embed` 先建索引）与读取时上下文投影（`get_current_context`）；话题合并和自动人物身份确认尚未实现（身份只来自人工确认的 speaker binding）。
+各工具的精确输入由 MCP `tools/list` 公布；完整记忆家族为 23 个工具（18 只读、5 写入），同一二进制还注册 8 个事件原型工具。旧查询使用 `limit/offset` 分页；`build_context`、简报等入口有各自的字节预算，但尚未实现草案要求的统一 ContextEnvelope、快照游标和通用双时间查询协议。`get_current_context` 已支持确定性状态推导，不能将其误写为完全不支持状态。
+
+`search_memory` / `query_context` 的关键词检索是字面匹配；`build_context` 可选语义召回，普通 MCP 默认 v1＋离线 hash/raw。worker 的 embed 阶段可增量建索引，`context-embed` 也可为已有库一次性建立索引；查询与索引必须使用相同 provider/model/dimensions。日常 Web 可显式启用 v2＋真实 embedding＋RRF，配置不会改变 MCP 默认。话题合并和自动人物身份确认尚未实现，身份只来自人工确认的 speaker binding。
+
+跨会话归纳通过 Web 显式注册与同意，再由独立配置的 consolidate worker 生成；结果始终为 `proposed`，MCP 仅提供只读入口，不自动参与检索或确认事实。配置与 HTTP 契约见 [记忆重点与上下文简报](memory-highlights-context-brief.md#跨会话归纳)。
 
 ## 与既有代码的关系
 

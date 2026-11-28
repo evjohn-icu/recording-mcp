@@ -1,5 +1,7 @@
 # 本地 Web / 记忆系统审计（只读代码审阅）
 
+本文件是下述早期 HEAD 的历史审计与建议，不是当前缺陷清单。纠错、遗忘、Profile 与可选 ANN 的后续实现见 [本地 v2 验证](local-v2-verification.md)，真实语义、共享候选、跨会话归纳及日常部署见 [最新验证记录](memory-highlights-context-brief-validation.md)；各报告仍保留未通过门槛与验证边界。
+
 > 范围：当前工作树的实际源码、合成评测报告（`/tmp/recording-mcp-{head-audit-eval,current-original-fixtures-eval,current-audit-eval}.json`）及同级 `../recording-mcp-references`。未读取项目 `data/`、私密资料、凭证或环境设置；未访问外网。本文件是审计/设计建议，不代表实现已完成。
 >
 > 被审计仓库 HEAD：`b43125874f5be73c15d4cc648b08319a62af13eb`。工作树已有大量其他修改，本文没有更改这些文件。

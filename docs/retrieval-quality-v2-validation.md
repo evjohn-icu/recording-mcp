@@ -1,5 +1,7 @@
 # Retrieval Quality v2 验证记录
 
+本报告记录下述 2026-10-25 冻结校准，原始指标与 FAIL/NOT_RUN 不变。后续 raw/RRF 对照、真实来源小样本和显式日常 Web 接入见 [最新验证记录](memory-highlights-context-brief-validation.md)；当前配置见 [检索运行说明](retrieval-quality-v2.md)。后续试用不等于本版冻结门禁通过。
+
 日期：2026-10-25。全部数据为仓库合成夹具或测试临时目录；未读取私人资料和录音，未修改 `contracts/ingest-v1/`。默认检索路径保持 v1。
 
 ## 测试先行记录

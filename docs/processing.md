@@ -25,8 +25,11 @@
       → ApplyAnnotations → publication_runs（committed / conflict）
       → process.Enqueue 创建 curate 任务（仅 committed 版本）
   → context-worker 领取 curate 任务 → pipeline.CurateHandler：
-      运行 --curator-command（agent 经 MCP 只读调查，把提议写入 $CONTEXT_PROPOSALS）
-      → DecodeProposalFile → ValidateTopicLinks → InsertLinks（status=proposed）
+      BuildCuratorInput（封闭候选输入，单一读取事务 + 语义补召回）
+      → 运行 --curator-command（内置 scripts/curator.py 读取 $CONTEXT_CURATE_INPUT，
+        或外部 MCP agent 只读调查，把提议写入 $CONTEXT_PROPOSALS）
+      → DecodeProposalFile → 单一事务内复核来源快照与证据 → InsertLinks（status=proposed）
+      → process.CompleteTx 完成租约
 ```
 
 - **接收与入队原子**：`IngestTranscript` 在同一数据库事务内写入原话、来源附件并调用 `process.EnqueueTx`，来源保存和任务创建不会半途分离。重复导入相同分片时，附件和任务都幂等（`INSERT OR IGNORE`），返回已存在的任务 ID，不会产生重复业务任务。
@@ -79,25 +82,31 @@
 1. payload 缺少 `conversation_id` 或 `annotation_version`、或版本带前后空白时任务直接报错——publish 入队的 payload 总是携带 `auto-<hash>` 版本，这类值只能来自手工构造的坏任务。
 2. `Command` 为空时任务以 `curate:<version>+skipped:no-command` 成功结束，不写任何记录、不读数据库——未配置策展的部署不会陷入重试风暴，任务记录本身说明原因。
 3. 新鲜度检查（在 no-command 之后、运行 curator 之前）：读取 `conversations.annotation_version` 与 payload 版本逐字节比对。版本不一致说明该任务对应的注释已被后续提交取代（新的 publish 或手工 `apply_annotations` 都会改版本），任务以 `curate:<version>+skipped:superseded` 成功结束——不运行 curator、不写任何链接；会话不存在则报错。curator 运行结束后、写入前会再查一次版本，运行期间被取代同样以 `+skipped:superseded` 收尾、不写入。陈旧任务按成功收尾（而非报错）是为了不被 `max_attempts=3` 反复重试后标成 `failed`。
-4. 否则在临时目录里以 `sh -c` 运行命令，并注入环境变量：`CONTEXT_DB`（数据库绝对路径）、`CONTEXT_PROPOSALS`（命令必须写入的提议文件路径）、`CONTEXT_CURATE_CONVERSATION`、`CONTEXT_CURATE_VERSION`。curator 是外部 agent：它只通过 MCP 读记忆库，`CONTEXT_DB` 仅供其 MCP 客户端指向同一个库，校验与写入仍在本进程完成，agent 无法绕过证据规则。命令输出（合计上限 4 KiB）只用于错误信息。
-5. 命令失败、超时（`--curator-timeout`，默认 15 分钟）、没有写出提议文件或 JSON 非法，都作为可重试错误交回队列。
-6. 读到提议文件后依次调用 `DecodeProposalFile`（必须是常规文件且为合法 UTF-8；拒绝未知字段与多余内容；文件上限 4 MiB，读取时同步限量、不信任 stat 快照；`proposals` 上限 500 条；每条证据至多 100 轮——文件级超限整份失败，单条证据超限只拒该条）、`ValidateTopicLinks`、`InsertLinks`。结果引用形如 `curate:<version>+proposals:<通过数>+rejected:<被拒数>+written:<实际写入行数>`；`written` 只统计新建或刷新的行，重放同一提议为 0，被拒绝过的行保持原判不动。
+4. 否则在私有临时目录里构建候选输入并运行命令。输入由 `pipeline.BuildCuratorInput`（`internal/pipeline/curator_input.go`）构建：版本 `curator-input-v1`，只含**已发布 current notes**——note 非 stale、摘要非空且全部证据满足 `memory.CurrentSpeechTurnPredicate` 才合格，任一失效/ambient/缺失证据则整条 note 排除；未发布 candidate 不进入策展。目标证据最多 200 行、其它会话证据最多 120 行，每条最多 100 个真实 turn ID、摘要最多 1000 rune，整份 payload 上限 2 MiB（超出整次报错，不静默裁剪）。配置了真实 embedding provider（非 `hash`/`off`）时按目标 topic 标题做有限语义补召回（最多 8 次 query），状态记入 `semantic_status`（`not_configured` / `index_empty` / `unavailable` / 正常）；来源指纹（notes 版本、turn 内容哈希、topic 归属）在构建后复核，来源变化返回 `curator input sources changed`，不运行外部命令。构建/写入失败直接使 job 失败，不降级到没有指纹校验的执行。输入文件以 0600 写入临时目录并注入 `CONTEXT_CURATE_INPUT`；原有四个环境变量保留供外部 MCP 命令使用。
+
+   两条内置/外部策展命令的差异（完整契约见 [associations.md](associations.md) 的“自动触发”）：
+
+   - **内置 `scripts/curator.py`**：不读数据库、不做 MCP 调查。它必须读取并校验 `CONTEXT_CURATE_INPUT`（版本、目标会话与注释版本），只对输入 shortlist 提议：两端必须来自输入、至少一端属于目标、每条提议的证据必须是实际发送证据的子集且两端各有引用；有向关系（`follow_up`/`update`）要求两端话题的提及时间已知且可比较。非法引用、NaN confidence 等使命令非零退出，不剪引用或钳制数字后保存；合法空输入写空 proposals 且零模型调用。管理员经环境变量配置模型端点（不读取 payload URL）。
+   - **外部 MCP 命令**（如 `scripts/run-curator.sh`）：沿用原有 agent 会话式调查，读 `CONTEXT_DB` 把 MCP 客户端指向同一个库，只读调查后把提议写入 `CONTEXT_PROPOSALS`。handler 不要求外部命令遵守本次 shortlist，但提交时的复核规则相同。
+
+5. 命令失败、超时（`--curator-timeout`，默认 15 分钟）、没有写出提议文件或 JSON 非法，都作为可重试错误交回队列；输入文件缺失、无效 UTF-8/JSON 或超限同样非零退出。
+6. 读到提议后在一个提交事务内完成：复核 manifest 未变、两端 topic 仍存在、每条证据 turn 满足 `memory.CurrentSpeechTurnPredicate` **且非 ambient**，然后在同一事务内写 proposed links 并 `process.CompleteTx`。任一复核失败以 `curate:<version>+skipped:source-changed` 成功结束，不写任何链接。结果引用形如 `curate:<version>+proposals:<通过数>+rejected:<被拒数>+written:<实际写入行数>`；`written` 只统计新建或刷新的行，重放同一提议为 0，被拒绝过的行保持原判不动。公共 `context-associate` 的 `ValidateTopicLinks` CLI 契约保持原样（见 [associations.md](associations.md)），handler 内新增的 ambient 检查不影响它。
 
 人工复核仍由 MCP 工具 `list_memory_links` / `review_memory_link` 执行（见 [associations.md](associations.md)），自动触发只负责产出 `status=proposed` 的建议。
 
 ## 表结构摘要
 
-迁移集中在 `internal/migrations`（当前版本 23：v1–v5 为处理链路，v6 `memory_links`，v7 `annotation_history`，v8 `derived_artifacts` / `derived_artifact_sources`，v9 `speaker_bindings` / `speaker_binding_events`，v10–v22 依次覆盖活动头不变式、环境音分类 `turn_classes`、语义索引 `memory_embeddings`、云同步状态、遗忘与 profile 退休、抑制清理、轮次反查索引、处理运行时、记忆高亮、worker 心跳、录音源字节与 ASR 进度，v23 为音频分析新表），时间列为 unix 毫秒 INTEGER。
+迁移集中在 `internal/migrations`（当前版本 26：v1–v5 为处理链路，v6 `memory_links`，v7 `annotation_history`，v8 `derived_artifacts` / `derived_artifact_sources`，v9 `speaker_bindings` / `speaker_binding_events`，v10–v22 依次覆盖活动头不变式、环境音分类 `turn_classes`、语义索引 `memory_embeddings`、云同步状态、遗忘与 profile 退休、抑制清理、轮次反查索引、处理运行时、记忆高亮、worker 心跳、录音源字节与 ASR 进度，v23 为音频分析新表，v24 profile 退休清理、v25 遗忘音频暂存、v26 跨会话归纳 `consolidations` / `consolidation_sources` / `consolidation_requests` 与 `worker_heartbeats` 的 `consolidate_enabled` / `consolidate_available` 列），时间列为 unix 毫秒 INTEGER。
 
 ### processing_jobs（迁移 v2 processing-queue）
 
 | 列 | 说明 |
 | --- | --- |
 | `id` | 主键，`job:<hash>` |
-| `stage` | 阶段名，当前为 `extract`、`publish` 或 `curate` |
+| `stage` | 阶段名：`extract`、`publish`、`curate`、`embed`、`consolidate`、`audio_<capability>`（及 `ingest`/`asr` 等摄入阶段） |
 | `input_snapshot_id` | 不可变输入快照（附件）ID |
 | `idempotency_key` | 唯一；幂等键决定任务 ID |
-| `status` | `queued / running / succeeded / retry_wait / failed / cancelled`（`cancelled` 仅保留在约束中，当前无取消路径） |
+| `status` | `queued / running / succeeded / retry_wait / failed / cancelled`（`cancelled` 有实际写入路径：依赖冲突、跨会话归纳注册删除、来源遗忘与归纳失效会取消未完成任务并清空其 payload/租约） |
 | `priority`、`payload_json` | 领取排序按 `priority DESC, available_at ASC, created_at ASC` |
 | `max_attempts` / `attempt_count` | 默认 3 次 |
 | `available_at` | 下次可领取时间（重试退避在此之后） |
@@ -300,7 +309,21 @@ make build
 
 worker 嵌入端与查询端默认一致（`hash`/256，开箱匹配）；`openai` 需两侧 flags 对齐（`--embed-provider openai --embed-endpoint ... --embed-model ... --embed-dims ... --embed-key-env EMBED_API_KEY` 与 `context-memory --semantic-provider openai ...`），不一致时查询侧降级到字面分支并在 `gaps` 说明，不报错。新增 flags：`--embed-provider`（默认 `hash`）、`--embed-dims`（默认 256）、`--embed-endpoint`、`--embed-model`、`--embed-key-env`（默认 `EMBED_API_KEY`）、`--allow-synthetic`（放行占位候选生成器）、`--generator-temperature`（默认 -1 = 请求体省略 temperature）。
 
-`context-worker` 的完整参数：`--db`（必填）、`--worker-id`（默认 主机名+随机后缀）、`--stages`（默认 `ingest,asr,extract,publish,curate,embed`；配置音频分析后自动追加已启用的 `audio_<capability>` stage，显式传 `--stages` 则以显式值为准）、`--lease`（默认 30s）、`--poll`（默认 1s）、`--once`、`--executor`（`synthetic|pipeline`，默认 `pipeline`；`synthetic` 仅演示/测试，运行时打 stderr 警告）、`--decision-url`（默认空 = 不做 Decision 评估，extract 照常提炼；配置时 HTTP 超时 30s）、`--decision-model`（默认 `jev-style-2b-v2`）、`--generator`（`off|synthetic|openai`，默认 `off`；`synthetic` 需 `--allow-synthetic`）、`--generator-url`、`--generator-model`（默认 `glm-5.3-flash`）、`--generator-key-env`（默认 `GENERATOR_API_KEY`）、`--generator-timeout`（默认 180s）、`--curator-command`（默认空，空则 curate 任务以 skipped 结束）、`--curator-timeout`（默认 15m）、`--curator-model`（默认 `curator`）、`--audio-analysis-config`（默认空 = 音频分析整体关闭；与 web / context-memory / context-audio 指向同一份 `audio-analysis-config-v1`）、`--embed-input-type`（向 Qwen 嵌入服务发送 `input_type` 字段）、`--health-addr`（worker 健康端点）、`--synthetic-delay`。启动时会先执行 `migrations.Apply`。`--executor synthetic` 运行时打 stderr 警告 `synthetic executor acknowledges jobs without real processing (demo/test only)`，并注明 embed 任务被空转确认、`get_processing_status.indexing_status` 停留 `pending`；`--generator openai` 未提供 `--generator-url` 时启动即报错。
+`context-worker` 的完整参数：`--db`（必填）、`--worker-id`（默认 主机名+随机后缀）、`--stages`（默认 `ingest,asr,extract,publish,curate,embed,consolidate`；配置音频分析后自动追加已启用的 `audio_<capability>` stage，显式传 `--stages` 则以显式值为准）、`--lease`（默认 30s）、`--poll`（默认 1s）、`--once`、`--executor`（`synthetic|pipeline`，默认 `pipeline`；`synthetic` 仅演示/测试，运行时打 stderr 警告）、`--decision-url`（默认空 = 不做 Decision 评估，extract 照常提炼；配置时 HTTP 超时 30s）、`--decision-model`（默认 `jev-style-2b-v2`）、`--generator`（`off|synthetic|openai`，默认 `off`；`synthetic` 需 `--allow-synthetic`）、`--generator-url`、`--generator-model`（默认 `glm-5.3-flash`）、`--generator-key-env`（默认 `GENERATOR_API_KEY`）、`--generator-timeout`（默认 180s）、`--curator-command`（默认空，空则 curate 任务以 skipped 结束）、`--curator-timeout`（默认 15m）、`--curator-model`（默认 `curator`）、`--audio-analysis-config`（默认空 = 音频分析整体关闭；与 web / context-memory / context-audio 指向同一份 `audio-analysis-config-v1`）、`--embed-input-type`（向 Qwen 嵌入服务发送 `input_type` 字段）、`--health-addr`（worker 健康端点）、`--synthetic-delay`、`--consolidate-generator`（`off|synthetic|openai`，默认 `off`）、`--consolidate-url`、`--consolidate-model`（默认 `glm-5.3-flash`）、`--consolidate-key-env`（默认 `CONSOLIDATE_API_KEY`）、`--consolidate-timeout`（默认 60s）、`--consolidate-pi-provider`、`--consolidate-pi-models-file`（见下节）。启动时会先执行 `migrations.Apply`。`--executor synthetic` 运行时打 stderr 警告 `synthetic executor acknowledges jobs without real processing (demo/test only)`，并注明 embed 任务被空转确认、`get_processing_status.indexing_status` 停留 `pending`；`--generator openai` 未提供 `--generator-url` 时启动即报错。
+
+### consolidate stage（跨会话归纳；默认 off）
+
+`internal/consolidate` 基于上下文简报的 scope 建立持久注册（迁移 v26 三张表），生成 `assertion_state=proposed` 的跨会话摘要，**不进入检索、不写入任何已确认字段**；读取入口与 Web/MCP 表面详见 [memory-highlights-context-brief-validation.md](memory-highlights-context-brief-validation.md)。
+
+- **生成器选择**：`--consolidate-generator off|synthetic|openai`（默认 `off` = 不归纳、不自动维护）。`synthetic` 与候选生成器同一 `--allow-synthetic` 守卫；`openai` 需要 `--consolidate-url`，key 从 `--consolidate-key-env` 读取。独立于候选生成器：归纳关闭时 extract 照常运行。
+- **Pi 通道**：显式传 `--consolidate-pi-provider`（配合 `--consolidate-model`，可选 `--consolidate-pi-models-file` 指定 Pi `models.json` 路径）即启用真实 OpenAI 兼容归纳，不再需要 `--consolidate-generator`。它与**显式**设置 `--consolidate-generator`（连显式 `off` 也冲突）、`--consolidate-url`、`--consolidate-key-env` 互斥（默认 key-env 名不算显式设置）；文件里缺该 provider 时启动拒绝；未选择 Pi 时根本不读 Pi 配置；任何路径都不执行 key 获取命令。
+- **心跳与能力**：`ConsolidateEnabled` 表示配置了非 off 生成器，`ConsolidateAvailable` 还要求 `consolidate` stage 在本 worker 的 stages 中；能力面据此判定归纳可用（都不可用时如实返回 `no_consolidate_worker`，不是服务故障）。
+- **自动维护**：仅对用户显式注册且同意（`consent`）开启 `auto_maintain` 的固定 scope 运行，worker 不自动新建范围。stage 启用且生成器非 off 时，`consolidate.ScanAuto` 在 worker 启动和每次 5 秒心跳 tick 中各扫一轮、每轮最多 10 个注册：先对每个注册重建快照并比对指纹，内容无变化不入队、不调用模型；每检查一条（无论入队、无变化或出错）都推进 `auto_checked_at` 游标，坏注册不阻塞后续。上一轮自动 job `failed` 时不会用同一指纹无限重入队，等来源变化或用户手动 refresh。
+- **执行与提交**：领取 `consolidate` job 后重建快照；`snapshot_id`/指纹/注册版本与 payload 不符则以 `consolidate:stale` 幂等收尾（`cancelled` 请求、`CompleteTx`、返回 `ErrFinalized`），不写结果也不递增版本。合格来源覆盖不足 2 个会话时写空结果，不调用生成器。模型调用在事务外，返回后在**同一写事务**内重读注册版本与快照、复核证据会话覆盖、写 `consolidation_sources` 与结果、递增 `version`、完成请求与 job；任何复核失败回滚。非法模型条目被丢弃并计数，全部非法时记 `no_valid_summaries` 且 job 成功，不无限重试。
+- **读取失效**：每次读取结果都实时重建快照并与存储指纹比对；来源变化（含 note 抑制、转写修订、`InsertLinks` 原地刷新 link 正文、speaker 绑定变更）即隐藏旧正文并标记 stale，不依赖调度器已运行。
+- **遗忘**：永久遗忘按精确来源（实际被删的 note/turn ID）清除受影响归纳的正文、来源与历史，取消未完成的 consolidate job；整会话/整录音遗忘仍会枚举并命中全部相关注册。Profile 退休清理同样清空这三张表（退休写入屏障拒绝残留写入）；因此 v26 库不能用旧 binary 执行遗忘/退休路径。
+- **升级注意**：升级到 v26 前应对完整 Profile 停写并备份（`context-backup` 输出在 profiles-root 之外，确认后才移入受管 backups）。
+- **本地脚本**：`scripts/local-start.sh` 透传 `CONSOLIDATE_PROVIDER/CONSOLIDATE_ENDPOINT/CONSOLIDATE_MODEL/CONSOLIDATE_KEY_ENV/CONSOLIDATE_TIMEOUT` 与 `CONSOLIDATE_PI_PROVIDER`、`CONSOLIDATE_PI_MODELS_FILE`；Pi provider 存在且未设 `CONSOLIDATE_PROVIDER` 时不传 generator flag；`WORKER_STAGES` 透传为 `--stages`。
 
 ## 与开发计划的对应
 

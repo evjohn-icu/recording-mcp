@@ -173,7 +173,9 @@ publish 提交后 `context-worker` 会自动入队一个 curate 任务（幂等�
 | `CONTEXT_CURATE_CONVERSATION` / `CONTEXT_CURATE_VERSION` | 触发这次策展的会话与注释版本 |
 | `CONTEXT_CURATE_INPUT` | 私有临时目录中的 0600 `candidates.json`，版本 `curator-input-v1`；内置脚本必须读取并校验 |
 
-命令结束后由 worker 在单一提交事务中复核来源快照、两端 topic、全部证据的 current speech 状态，写入 proposed links 并完成租约任务。来源改变或引用不再合格时以 `curate:<version>+skipped:source-changed` 完成，不写链接。外部 MCP 命令仍可在原 DB 范围调查，不要求使用本次 shortlist；公共 `context-associate` 校验契约保持原样。正常结果引用形如 `curate:<version>+proposals:3+rejected:0+written:2`。命令失败、超时、缺文件、JSON/输入非法按错误交回队列；未配置命令时在读取候选前返回 `skipped:no-command`。
+注意：stage 是否自动跑取决于 worker 的 `--stages`。内置脚本路径下 curate 任务由 publish 提交自动入队，但**只在 worker 实际领取 `curate` stage 时执行**；把 stages 限定为 `embed,consolidate`（例如本机当前服务的 `WORKER_STAGES=embed,consolidate`）意味着日常只做索引与归纳，curate 任务排队但不消费，策展不会自动运行——这是显式选择，不是故障。同理 `embed`/`consolidate` 出现在 stages 中也不代表 curate 被启用。
+
+命令结束后由 worker 在单一提交事务中复核来源快照、两端 topic、全部证据的 current speech 状态且非 ambient，写入 proposed links 并完成租约任务。来源改变或引用不再合格时以 `curate:<version>+skipped:source-changed` 完成，不写链接。外部 MCP 命令仍可在原 DB 范围调查，不要求使用本次 shortlist；公共 `context-associate` 校验契约保持原样。正常结果引用形如 `curate:<version>+proposals:3+rejected:0+written:2`。命令失败、超时、缺文件、JSON/输入非法按错误交回队列；未配置命令时在读取候选前返回 `skipped:no-command`。
 
 本仓库自带两条策展命令，与上一节手工配方的唯一区别是“谁把提议文件写出来”；校验、状态与复核规则完全一致：
 

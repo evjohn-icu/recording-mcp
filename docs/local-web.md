@@ -12,6 +12,8 @@
 本地 profile，数据库、音频与事件平面都放在 profile 目录内；它与 `--db`/`--audio-dir` 互斥。Docker 部署
 即使用该模式，备份与恢复也按 profile 布局走，见下文。
 
+本手册覆盖 legacy 单库与 Profile 两种模式。日常 Profile 的创建、迁入与启动见 [本机使用说明](local-v2.md)；记忆重点、确定性简报、独立模型润色和跨会话归纳见 [简报运行说明](memory-highlights-context-brief.md)。普通部署仍使用 v1＋hash/raw；显式启用日常检索的配置见下文。
+
 ## 合成演示（推荐的首次检查）
 
 ```sh
@@ -64,14 +66,19 @@ bin/context-web \
   --semantic-provider hash
 ```
 
-`context-web` 启动时使用当前程序内置的 migration runner；本次 Web 演示/文档改动不
-引入新的 schema migration，正常启动不应需要人工迁移步骤。若数据库来自很旧的版本，
-仍应先备份并让同一版本的程序报告其已有 migration 行为；不要用 synthetic eval 去
-“升级”生产库。
+`context-web` 启动时运行内置 migration runner，当前 SQLite 版本为 v26。升级前停止 Web、worker、同步及其他写入进程并备份完整 Profile；迁移不需要手工 SQL。v26 新增归纳数据及清理 capability 屏障，旧二进制不能执行其遗忘、抑制或退休清理。升级与回滚要求见 [部署手册](productization/deployment.md#升级)，不要用 synthetic eval 升级已有库。
 
 worker 是另一个生命周期：真实摄入需要时，在单独终端按实际 generator 配置运行
 `bin/context-worker --db data/context-memory.db ...`。启动 Web 不会隐式启动 worker，
 合成演示也不需要它。
+
+### 日常检索与归纳
+
+`context-web --daily-search` 要求 `--semantic-provider openai`，并将该 Web 的默认搜索设为混合检索、v2、RRF。先为同一 Profile 使用相同 provider/model/dimensions 建立真实 embedding 索引；启动器的完整配置见 [日常检索与归纳](local-v2.md#日常检索与归纳)。该开关不改变 MCP 或普通部署的默认值。
+
+页面遵循服务端 capabilities，保留显式 v1/v3 URL 和 `hybrid=0`。带主题筛选、v1/v3 或关闭混合时会清除不适用的 RRF 请求；HTTP 显式传入非法 `fusion=rrf` 组合仍返回 400。缺 reranker/assessor 时响应如实标记 degraded；`trace.semantic.indexed` 是本次查询命中数，不是全库索引数。检索机制与限制见 [混合检索](hybrid-retrieval.md)。
+
+跨会话归纳需要独立配置的 worker，注册范围、手动生成和开启自动维护均在“上下文简报”页操作。配置模型不会自动注册范围或授权自动维护；每条结果始终是待核对的 `proposed`，来源变化时隐藏旧正文。日常实例可用 `WORKER_STAGES=embed,consolidate` 保留历史提炼任务；此时不会自动消费 extract、curate 或 worldline 阶段。Web 可选简报润色另行配置，不随归纳模型开启。
 
 ## 数据与操作边界
 
@@ -82,11 +89,11 @@ worker 是另一个生命周期：真实摄入需要时，在单独终端按实�
 记忆保留。Web 上对应的录音/片段会显示 `deleted`，播放接口返回 410，并提示“录音已
 删除（转写与归纳保留）”。删除音频不会抹除审计证据，也不是删除会话或记忆的操作。
 
-### ASR 编辑目前不支持
+### 转写修订与说话人复核
 
-Web 的转写 tab 是 ASR 原文只读视图；不能在浏览器中直接改字、改 speaker 或覆盖
-`turns`。纠错必须通过新的转录 revision 走既有 ingestion 路径，使旧 revision 能够
-审计并按 stale 规则处理。Web 支持的是带证据的 note summary 修订，不等于 ASR 编辑。
+详情页支持纠正整个 segment 的文字并提交新 transcript revision。请求携带预期 revision，冲突时保留草稿；旧 revision 留作历史，依赖它的派生内容失效。入口为 `GET /api/turns/{id}/transcript-source` 与 `POST /api/conversations/{id}/recordings/{recordingID}/segments/{segmentID}/correction`，不直接覆盖旧 turns。note summary 修订是另一条操作路径。
+
+说话人标签按录音内的 revision 提议并由人工确认、拒绝或撤销，确认不会跨新 revision 自动继承，也不代表跨录音自动识别身份。操作及遗忘语义见 [审阅、修正与删除](local-v2.md#审阅修正与删除)。
 
 ### 备份：单库 SQLite backup 的适用范围
 
@@ -136,17 +143,13 @@ PY
 
 ## 发布、回滚与证据口径
 
-1. 发布前做带时间戳备份：legacy 单库用上面的 SQLite backup API；profile 布局用
-   [deployment.md](productization/deployment.md) 的停写 `context-backup` 归档。记录将使用的 binary、
-   `web/dist` 和 loopback 端口。
-2. 先停止旧的 Web 进程，再替换 binary/前端并启动；用 `/healthz` 和随机 bootstrap
-   token 做本机检查。不要让新版本覆盖数据库文件。
-3. 回滚时停止新进程，恢复旧 binary/前端并重新启动；只有在明确的灾难恢复操作中才
-   从已验证备份恢复数据库。回滚不得把空的 synthetic DB 或旧副本直接覆盖当前数据。
+1. 发布前停止所有写入进程并做带时间戳的完整备份。Profile 布局使用 [部署手册](productization/deployment.md#升级) 的 `context-backup` 归档；legacy 模式需同时保全 memory SQLite、事件平面与音频，上面的单库副本不足以恢复部署。记录 binary、`web/dist` 和 loopback 端口。
+2. 停止旧进程后替换 binary/前端并启动，以 `/healthz` 及对应的 Profile 登录或 legacy bootstrap token 检查。启动时检查迁移日志与实际 schema 版本。
+3. 回滚前核对 schema 与清理能力兼容性，不能只换回旧 binary。v26 的清理 capability 会阻止旧程序执行遗忘、抑制和退休；需要数据库恢复时，只使用经过最新遗忘屏障校验的完整备份。不要用 synthetic DB 或历史单库副本覆盖当前资料。
 4. 记录结果时区分真实证据：合成 eval、合成正弦 PCM 和 loopback UI 检查不能替代
    真实 ASR、真实云端、Android 真机或生产数据验证。没有相应日志/设备/凭据的项目
    必须标为 `NOT_RUN`，不能因为合成演示通过就写成 PASS；例如真实 ASR 准确率、真实
    Cloudflare 部署、真机行为和公网暴露检查均应在没有证据时保持 `NOT_RUN`。
 
 
-当前未通过项及实际浏览器验证见 [local-web-verification.md](local-web-verification.md)。首次运行可用合成演示检查完整流程。
+早期 Web 交付记录见 [local-web-verification.md](local-web-verification.md)，本地 v2 验证见 [local-v2-verification.md](local-v2-verification.md)，日常接入、真实模型及跨会话归纳的最新证据见 [简报验证记录](memory-highlights-context-brief-validation.md)。各报告的 PASS/FAIL/NOT_RUN 限于其记录的版本与执行范围。

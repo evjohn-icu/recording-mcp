@@ -80,6 +80,8 @@ type SemanticRetriever interface {
 
 `v1`、`v2` 有文本查询时，预算与候选池截取前依次排列三组候选：条目自身转写或笔记摘要包含完整查询的字面命中、其余字面或语义直接命中、仅由导航或确认链接扩展的候选。完整查询使用大小写不敏感的子串匹配。组内按融合分降序，随后按类型优先级及 ID 升序排列。无文本查询及实验性 `v3` 使用类型优先级、融合分降序、ID 升序。
 
+除上述加权和（`raw`，也是省略 `fusion` 时的默认）外，显式 `fusion=rrf` 实验仅支持 v2 非空 query、无 `now`、无 `topic_ids`，按直接 lexical/semantic 后端排名计算 `1/(60+lexical_rank)+0.8/(60+semantic_rank)`，导航/confirmed-link 不参与；完整约束与校准诊断见 [检索 v2](retrieval-quality-v2.md#使用)。日常档（`context-web --daily-search`，要求真实 embedding provider）把 Web 混合检索默认改为 v2 并对非 topic 查询默认 rrf，通过 `capabilities.retrieval` 的 `default_version` / `daily_search` / `default_fusion` 声明；`daily_search` 与 `default_fusion` 在普通部署省略，`default_version` 恒有值，普通部署保持 `v1` + `hash` + raw。`trace.semantic.indexed` 记录本次查询语义分支的命中数，不是索引总条目数。
+
 ### 3.4 降级模式
 
 | 触发 | `Degraded` | `Gaps` kind | 行为 |
@@ -87,6 +89,7 @@ type SemanticRetriever interface {
 | 未配置语义后端 | true | `semantic_unavailable` | 仅字面检索 |
 | 语义索引为空 | true | `semantic_index_empty` | 仅字面检索 |
 | 未配置重排器 | true | —— | `DegradeReason` 保持 `degradeNoReranker` |
+| 未配置充分性判断模型 | true | `evidence_assessment_unavailable` | v2 条目照常返回，充分性记 `unknown` |
 | 重排失败 | true | —— | 保留确定性结果 |
 
 ### 3.5 不变量与执行位置

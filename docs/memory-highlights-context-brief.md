@@ -47,11 +47,11 @@ MCP 新增只读工具 `list_highlights(recording_id)` 和 `build_context_brief`
 
 ## 升级与遗忘
 
-SQLite v19 新增 memory_highlights 和 memory_highlight_requests，并安装退休写入屏障。已有 v18 数据库启动时通过原有 runner 升级；不需要新增服务。测试只对临时库验证升级，不能据此宣称任何真实用户库已经升级。上线前沿用既有 SQLite 一致备份流程，恢复必须保留遗忘和退休 fence。v19 之后不要用旧二进制执行遗忘或 Profile 退休：旧版本不知道新表的清理规则，不能保证其隐私删除语义。
+记忆重点最初由 SQLite v19 增加 memory_highlights 和 memory_highlight_requests，并安装退休写入屏障；当前最新 schema 为 v26，跨会话归纳与清理 capability 见下文。启动使用原有 migration runner；升级前停止所有写入进程并用 `context-backup` 创建完整 Profile 归档，恢复必须核对最新遗忘和退休 fence。不能用不认识新增数据表的旧二进制执行遗忘、抑制或 Profile 退休。实际升级步骤见 [部署手册](productization/deployment.md#升级)，已部署日常库的执行记录见 [日常接入验证](memory-highlights-context-brief-validation.md#日常接入2026-11-28)。
 
 永久遗忘把标记纳入预览状态摘要，编辑发生后旧预览不能提交。turn 遗忘同时删除重叠的无 turn_id 时间标记；无法判定时保守处理。已删除标记的请求账本不保存备注和 payload 摘要；重放不得复活。整个 Profile 退休清理新表并阻止新增、编辑和重放。
 
-实际命令和结果见 `docs/memory-highlights-context-brief-validation.md`。
+实际命令和结果见 [验证记录](memory-highlights-context-brief-validation.md)。
 
 ## P2：可选润色、导出与编辑体验
 
@@ -68,7 +68,7 @@ Highlights 可按标签筛选，显示录音绝对时间。409 冲突显示服�
 
 端点是管理员启动配置，不接受网页传入的 URL；HTTP 只接受 loopback，远端必须 HTTPS。需要鉴权时再传 `--brief-polish-key-env YOUR_KEY_ENV`，从指定环境变量读密钥。示例不表示该端口已有模型。Profile 选择模式和单 Profile/legacy 模式均支持这些参数。
 
-用户生成简报后，必须每次勾选「同意发送」并点击「生成独立候选」。服务可能是外部模型，界面明确说明发送内容；默认不发送任何私人资料。本次实现/测试没有连接外部模型，仅使用合成内容和 loopback 假模型。
+用户生成简报后，必须每次勾选「同意发送」并点击「生成独立候选」。服务可能是外部模型，界面明确说明发送内容；默认不发送任何私人资料。P2 首次验证只使用合成内容和 loopback 假模型；后续真实模型的合成冒烟见下文和验证记录，不能将其当作私人来源质量验收。
 
 新增 API（均复用 session/CSRF/Origin/请求体限制）：
 
@@ -82,7 +82,7 @@ Highlights 可按标签筛选，显示录音绝对时间。409 冲突显示服�
 
 候选只在响应与浏览器内存中存在，不存数据库；前后重新构建快照检查修订、遗忘、绑定和范围。结构校验不能证明模型文本真实，必须人工对照关联证据。永久遗忘不能撤回已复制/下载或已明确发送到外部服务的内容。
 
-本增量无数据库迁移，schema 仍为 v19；没有新增 MCP 写工具、依赖或专门的检索性能调优。取消过期前端请求、复用证据索引与模型调用预算减少无用工作。
+P2 润色增量本身没有新增数据库迁移（其实施时为 v19），也没有新增 MCP 写工具、依赖或专门的检索性能调优。当前 v26 的持久化归纳是下文单独的 worker 功能。取消过期前端请求、复用证据索引与模型调用预算减少无用工作。
 
 ### 复用 Pi 已保存的模型配置
 
@@ -119,7 +119,7 @@ worker 使用独立的 `--consolidate-generator off|synthetic|openai`，默认 o
 
 使用 `local-start.sh` 时，对应环境变量为 `CONSOLIDATE_PROVIDER`、`CONSOLIDATE_ENDPOINT`、`CONSOLIDATE_MODEL`、`CONSOLIDATE_KEY_ENV`、`CONSOLIDATE_TIMEOUT`。合成演示额外设置 `ALLOW_SYNTHETIC=1`。这些配置与已有候选抽取 `GENERATOR_*` 相互独立；默认不会开启归纳模型。MCP 只读工具 `list_consolidations` 接受可选 `registration_id` 和 `limit`（默认 20、上限 100）；省略 ID 返回无正文列表，指定 ID 执行当前来源复核，不新增 MCP 写入或确认路径。
 
-已有 Pi 模型配置时，可用 `CONSOLIDATE_PI_PROVIDER` 和 `CONSOLIDATE_MODEL` 启动 worker，或直接传 `--consolidate-pi-provider`、`--consolidate-model`；可选 `CONSOLIDATE_PI_MODELS_FILE` / `--consolidate-pi-models-file` 指定配置文件。选定 provider 后启用真实 OpenAI 兼容生成器，密钥只在应用启动时从保存的配置或命名环境变量读取，不执行密钥命令。Pi 选择与显式端点/密钥配置互斥；未选定任何生成器时仍默认 off。日常接入步骤见 [本机运行说明](local-v2.md#日常检索与归纳)。
+已有 Pi 模型配置时，可用 `CONSOLIDATE_PI_PROVIDER` 和 `CONSOLIDATE_MODEL` 启动 worker，或直接传 `--consolidate-pi-provider`、`--consolidate-model`；可选 `CONSOLIDATE_PI_MODELS_FILE` / `--consolidate-pi-models-file` 指定配置文件。选定 provider 后启用真实 OpenAI 兼容生成器，密钥只在应用启动时从保存的配置或命名环境变量读取，不执行密钥命令。Pi 选择与显式 `--consolidate-generator`、`--consolidate-url`、`--consolidate-key-env` 互斥，连显式 generator=off 也不能混用；使用启动器时应让 `CONSOLIDATE_PROVIDER/ENDPOINT/KEY_ENV` 保持未设置。未选择 Pi 或其他生成器时默认 off，不读取 Pi 文件。日常接入步骤见 [本机运行说明](local-v2.md#日常检索与归纳)。
 
 列表只返回注册元数据，不含归纳正文。读取单个归纳时，在同一读取事务中重建简报并校验保存的来源 manifest；来源修订、正文、人物绑定、记忆重点、关联状态或范围内证据集合变化后，返回 `stale=true`、`stale_reason=sources_changed` 并隐藏旧正文。重新生成后才显示新结果。coverage、gaps、truncated 和 model 随结果保存，不能把有限范围的归纳解释成全部历史。
 

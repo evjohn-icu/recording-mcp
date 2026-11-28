@@ -4,6 +4,8 @@
 calibration 因 p95 门禁 FAIL 且未生成 lock，真实音频质量因缺人工金标 NOT_RUN。下文只记录实际执行过的
 命令和结果。
 
+本文保留下述版本的发布证据与未通过项。后续 v2/RRF、共享话题候选、跨会话归纳和日常 Profile v26 接入见 [最新验证记录](../memory-highlights-context-brief-validation.md)，运行与迁移见 [本机手册](../local-v2.md)。后续小样本与运行冒烟不替代 v3 时延门禁、真实音频金标或生产就绪验收。
+
 ## 1. 分支与基线
 
 | 项 | 值 |

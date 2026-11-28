@@ -24,6 +24,18 @@ VOLC_API_KEY=               # 仅 ASR_PROVIDER=doubao 时需要
 
 `.env` 不提交。密码只通过环境变量进入容器，不写入镜像。
 
+### 容器转发与本地启动器的环境变量边界
+
+docker compose 只把下列变量传进容器（见 `docker-compose.yml`）：`RECORDING_PROFILE`、
+`MEMORY_PROFILE_PASSWORD`、`WEB_PORT`、`DATA_VOLUME`、`ASR_PROVIDER`、`AUDIO_ANALYSIS_CONFIG`、
+`GENERATOR_PROVIDER`、`EMBED_PROVIDER`、`VOLC_API_KEY`、`GENERATOR_API_KEY`、`EMBED_API_KEY`。
+**把新变量写进 `.env` 并不会让它们在 compose 里生效**——compose 既不读取也不转发 `WORKER_STAGES`、
+`DAILY_SEARCH`、`SEMANTIC_PROVIDER`、`EMBED_ENDPOINT`、`CONSOLIDATE_*`、`BRIEF_POLISH_*` 等
+原生启动器变量；要在容器里使用它们必须自行修改 compose 配置（属部署变更，本指南不提供现成配置）。
+`scripts/local-start.sh` 不加载 `.env`，它只透传调用 shell 已导出的变量；`scripts/local-gpu-up.sh`
+则以 `source` 方式读取 `--env-file`（默认仓库根 `.env`，要求属主为本用户且 `chmod 600`）——
+但只有加 `export` 或已导出的变量才会传给它启动的 `local-start.sh`。
+
 ## 启动
 
 ```sh
@@ -40,6 +52,33 @@ curl -fsS http://127.0.0.1:8788/healthz
 - 服务正常启动，`GET /api/capabilities` 返回 `asr.available=false`、`reason=asr_not_configured`；
 - 上传接口返回 409 `asr_unavailable` 与下一步 action，不会静默排队；
 - 已有录音的浏览、搜索与决策轨迹仍可用。
+
+## 原生日常使用（local-start.sh，非容器）
+
+容器部署保持最小配置（检索 v1/raw、hash 语义、无归纳模型）。原生日常接入的全部开关见
+[本机运行说明](../local-v2.md#日常检索与归纳)；要点如下，所有变量均为显式 opt-in，默认关闭：
+
+- **语义检索**：`SEMANTIC_PROVIDER=openai`（或 `EMBED_PROVIDER=local`）指向本机 Qwen embedding
+  服务（`EMBED_ENDPOINT` 等）。全局与 MCP 默认仍是 v1/hash/raw；只有 Web 加 `DAILY_SEARCH=1`
+  时日常检索才默认混合 v2/RRF，且该开关要求真实 semantic provider，hash/off 会被拒绝启动。
+  `capabilities` 在日常部署宣告 `retrieval.default_version=v2` 与 `daily_search=true`。
+- **worker 阶段**：`WORKER_STAGES` 透传给 `context-worker --stages`（默认
+  `ingest,asr,extract,publish,curate,embed,consolidate`）。例如只想跑嵌入与归纳可设
+  `WORKER_STAGES=embed,consolidate`。ASR/候选抽取/简报润色/归纳互相独立，任一未配置只是该项
+  不可用（如实 degraded），不等于服务故障。
+- **跨会话归纳**：两种互斥入口——(a) `CONSOLIDATE_PI_PROVIDER` + `CONSOLIDATE_MODEL`
+  （可选 `CONSOLIDATE_PI_MODELS_FILE`）复用 Pi 配置；(b) `CONSOLIDATE_PROVIDER/ENDPOINT/MODEL/KEY_ENV/TIMEOUT`
+  显式端点。两者混用会被 worker 拒绝（显式 `CONSOLIDATE_PROVIDER` 即使设为 `off` 也与 Pi 选择冲突；
+  不设任何归纳变量时 worker 默认 `--consolidate-generator off`，默认密钥环境名
+  `CONSOLIDATE_API_KEY` 不构成冲突）。**unset 所有归纳变量即关闭归纳**。synthetic 生成器仅用于
+  演示，需要额外 `ALLOW_SYNTHETIC=1`。归纳结果一律为 proposed，不进入检索；自动维护默认关闭，
+  启用需 Web 当次勾选同意。
+- **简报润色**：`BRIEF_POLISH_*` 只传给 Web，与候选抽取和归纳互不影响。
+
+本机（SMART-01）当前已把 Web/worker/embedding 作为 **systemd 用户服务** 运行在
+`127.0.0.1:8788/8789/8790`，配置位于 `~/.config/recording-mcp/worldline.env`。这是该机器的
+实际部署示例，不是仓库提供的安装器；此处不复制其私有配置值。在其它机器上请按上文变量与
+`scripts/local-start.sh` 自行配置。
 
 ## 停止与重启
 
@@ -138,9 +177,17 @@ DATA_VOLUME=recording-mcp-restore WEB_PORT=8790 docker compose -p recording-mcp-
 1. 先按[备份](#备份)的停写步骤做一次 `context-backup` 归档；
 2. `git pull` 后 `docker compose build`；
 3. 迁移在启动时自动执行：v20 worker 能力列、v21 `recordings.source_bytes` 与 v22 ASR 进度/GPU 心跳列是
-   新增列；v23 新建 audio analysis 表并补挂退役 fence，不是加列；
-4. `docker compose up -d`；`init` 会校验现有 profile 密码；
-5. 若启动失败，保留日志 `docker compose logs web worker`，不要删除数据卷。
+   新增列；v23 新建 audio analysis 表并补挂退役 fence，不是加列；v24 `profile-retirement-cleanup`、
+   v25 `forget-audio-staging` 与 v26 `cross-session-consolidation`（新增 consolidations /
+   consolidation_sources / consolidation_requests 三张表、归纳心跳列与退休写入 fence）按版本号顺序
+   一次性应用，SQLite 最新 schema 为 v26；
+4. 升级到 v26 **前必须做完整 Profile 停写备份**（`context-backup backup`）。v26 起，旧版本二进制
+   无法在该库上执行遗忘与 Profile 退休清理（capability fence），因此备份是回滚前的唯一完整快照；
+   备份输出路径必须位于 profiles root 之外，生成后可再移入受管 `backups` 目录。
+   注意：一旦库已升级到 v26，用旧二进制回滚**不能**重新执行遗忘/退休流程；只能整体恢复到升级前的
+   备份。当前 schema 不支持降级到 v25 及更早版本；
+5. `docker compose up -d`；`init` 会校验现有 profile 密码；
+6. 若启动失败，保留日志 `docker compose logs web worker`，不要删除数据卷。
 
 ## 安全边界
 

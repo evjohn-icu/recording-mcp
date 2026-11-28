@@ -4,6 +4,8 @@
 均为 BLOCKED/NOT_RUN，默认值未改变**。
 本文件只记录实际执行过的检查；没有运行的真实模型/门禁一律写 BLOCKED 或 NOT_RUN。
 
+本报告保留该轮 v3 profile/calibration 的结果。后续 v2/RRF、真实 embedding 与日常 Web 的显式配置见 [本机运行说明](../local-v2.md#日常检索与归纳) 和 [最新验证记录](../memory-highlights-context-brief-validation.md)，未解除本文 v3 门禁。下文“默认 v1＋hash”指普通部署与 MCP；启用日常模式的 Web 默认为 v2/RRF。
+
 ## 1. 交付内容
 
 | 项 | 位置 |

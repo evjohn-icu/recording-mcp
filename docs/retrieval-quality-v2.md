@@ -8,7 +8,9 @@ MCP `build_context` 接受 `retrieval_version`（`v1`/`v2`/`v3`，默认 `v1`，
 
 `context-memory` 和 `context-web` 用 `--decision-url` / `--decision-model` 配置重排，用 `--sufficiency-url` / `--sufficiency-model` 配置证据判断。两类端点使用 Decision `system_one` 协议。显式 `v2` 请求在配置充分性评估后会附加并返回最终预算内的来源证据。`v3` 请求按同一预算附加证据，并在预算前用有界候选及其证据进行准入。最终充分性评估只使用包内证据。 [检索 v3 配置](#检索-v3证据准入实验)
 
-`fusion` 省略或 `raw` 保持默认融合。显式 `rrf` 仅支持 `retrieval_version=v2`、非空 query、无 `now`、无 `topic_ids`；topic 分页的 rank 不能组成全局有序列表，因此拒绝按 topic 查询。直接候选按 `1/(60+lexical_rank)+0.8/(60+semantic_rank)` 融合，缺失分支贡献 0；过滤不压缩后续原始排名，同一来源重复命中取最小 rank。导航和 confirmed-link 扩展不参与此公式，完整查询命中 tier、证据去重和预算继续生效。实验响应新增 `trace.fusion=rrf` 与 `ranking[].retrieval_ranks`，`retrieval_branches` 仍记录原始分数；raw 响应不增加这两个字段。Web 搜索当前没有 fusion 开关。
+`fusion` 省略或 `raw` 保持默认融合。显式 `rrf` 仅支持 `retrieval_version=v2`、非空 query、无 `now`、无 `topic_ids`；topic 分页的 rank 不能组成全局有序列表，因此拒绝按 topic 查询。直接候选按 `1/(60+lexical_rank)+0.8/(60+semantic_rank)` 融合，缺失分支贡献 0；过滤不压缩后续原始排名，同一来源重复命中取最小 rank。导航和 confirmed-link 扩展不参与此公式，完整查询命中 tier、证据去重和预算继续生效。实验响应新增 `trace.fusion=rrf` 与 `ranking[].retrieval_ranks`，`retrieval_branches` 仍记录原始分数；raw 响应不增加这两个字段。未配置 reranker/assessor 时如实返回 `degraded` 与相应 gap（如 `rerank_unavailable`、`evidence_assessment_unavailable`），这是功能降级而非服务故障；缺失模型的证据充分性记 `unknown`。`trace.semantic.indexed` 是本次查询语义分支返回的命中数，不是语义索引的总条目数；索引总量需用索引工具或 `get_processing_status.indexing_status` 确认，不能拿某次 trace 的命中数当作索引规模。
+
+Web `/api/search/hybrid` 接受 `fusion=raw|rrf` 查询参数（非法值 400），并在服务端镜像 contextbuild 的组合校验（rrf 拒绝非 v2 或 topic 范围）。Web 界面本身没有独立的 fusion 控件；日常档（`context-web --daily-search`，要求 `--semantic-provider=openai`）把混合检索默认改为 v2 并对非 topic 的 hybrid v2 查询默认 `rrf`，topic 筛选、`lexical` 模式或显式 `fusion=raw` 都回到 raw；显式 URL 参数始终优先。该档通过 `capabilities.retrieval` 暴露 `default_version=v2`、`daily_search=true`、`default_fusion=rrf`；普通部署 `daily_search` 与 `default_fusion` 两个字段省略（omitempty），而 `default_version` 恒有值，普通部署为 `v1`，默认组合仍是 `v1` + `hash` + raw。`--daily-search` 与 `local-start.sh` 的 `DAILY_SEARCH=1` 是显式开关，普通安装不会自动启用；运行步骤见 [本机运行说明](local-v2.md#日常检索与归纳)。
 
 `context-eval --fusion raw|rrf` 仅作用于 retrieval pass，classic pass 保持原行为。质量脚本的 `--fusion` 默认省略，校准有效默认 raw；v1 基线始终 raw，v2 manifest、配置哈希和 `selected.fusion` 固定实验值。holdout 先从 lock 恢复 fusion，再计算配置哈希；显式冲突或旧 lock 缺 fusion 时拒绝，要求重新校准。v3 拒绝 rrf，省略/raw 保持原配置与锁行为。
 
@@ -67,7 +69,7 @@ v3 在融合排序之后、同源去重与预算之前加一道显式准入门�
 ### 服务端配置
 
 - 服务端用 `context-memory` / `context-web` 的 `--admission-policy <evidence-admission-policy-v1 JSON>` 启用；该 flag 要求同时配置 `--sufficiency-url` 且 `--sufficiency-model` 等于策略的 `assessor_model`，否则启动失败。`phase:"calibration"` 的策略被服务端拒绝，只有离线 `context-eval --calibration-mode` 接受；准入还要求语义后端已配置且 provider/model 与策略一致（`cmd/context-memory/main.go`、`cmd/context-web/main.go`、`internal/contextbuild/admission.go`）。
-- MCP `build_context` 与 Web `/api/search/hybrid` 均接受 `retrieval_version: "v3"`。Web 默认选择 `v1`，仅在 `capabilities.retrieval.v3_available` 为真时提供 `v3`。该字段要求已验证的策略、assessor 与语义后端。具体请求的 embedding 身份匹配由准入阶段检查。 [Web 版本选择](../web/src/api/retrieval-version.ts) · [服务能力声明](../internal/app/capabilities.go)
+- MCP `build_context` 与 Web `/api/search/hybrid` 均接受 `retrieval_version: "v3"`。普通部署的 Web 默认选择 `v1`（日常档例外，`--daily-search` 把默认改为 v2），且仅在 `capabilities.retrieval.v3_available` 为真时提供 `v3`。该字段要求已验证的策略、assessor 与语义后端。具体请求的 embedding 身份匹配由准入阶段检查。 [Web 版本选择](../web/src/api/retrieval-version.ts) · [服务能力声明](../internal/app/capabilities.go)
 - 缺策略、身份不匹配、缺 assessor、评估失败或输出非法 → v3 返回空 Items/Evidence、`sufficiency=unknown`、`degraded=true` 与 `admission_unavailable` / `admission_failed` gap，不回退 v1/v2；单候选完整证据超过 64KiB 时拒绝该候选而不截断正文；空 query 的显式导航返回导航上下文并标 `assessment_query_missing`（`internal/contextbuild/admission_inputs.go`、`admission_v3_test.go`）。
 
 ### 实验与发布记录

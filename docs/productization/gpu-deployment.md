@@ -14,6 +14,38 @@
 | 二进制 | `make build`（16 个二进制）与 `make web`（`web/dist/index.html`） |
 | 媒体工具 | `ffmpeg` / `ffprobe` |
 
+## 日常 Web / 嵌入 / 归纳接入
+
+`scripts/local-gpu-up.sh` 负责一次性启动与验收；日常常驻使用 `scripts/local-start.sh`
+（用法见 [本机运行说明](../local-v2.md#日常检索与归纳) 与
+[deployment.md 的环境变量边界一节](deployment.md#容器转发与本地启动器的环境变量边界)）：
+
+- **模型准备**：`scripts/fetch-local-models.sh` 下载并校验 `scripts/model-revisions.json` 钉住的
+  快照，ASR/embedding/决策模型共用；embedding 用 Qwen3-Embedding（1.12 GiB）。
+- **嵌入服务健康**：`--with-embedding` 启动的本地 Qwen 服务监听 `127.0.0.1:${EMBED_PORT:-8790}`
+  并提供健康端点，启动器等待其 ready 后才放行 web/worker；日常 `local-start.sh` 部署通过
+  `EMBED_ENDPOINT=http://127.0.0.1:8790/v1/embeddings`（worker/web 各自的 `SEMANTIC_ENDPOINT`/
+  `EMBED_ENDPOINT`）指向它。Web 健康检查是 `127.0.0.1:8788/healthz`，worker 是
+  `127.0.0.1:8789/healthz`（默认端口 = Web 端口 + 1）。
+- **共享 GPU 锁**：ASR、CUDA embedding 与音频分析串行使用同一把锁（`--asr-lock` /
+  `--gpu-lock` / 音频分析 `gpu_lock` 必须指向同一绝对路径，可用 `ASR_LOCK` 统一覆盖）；
+  未配置时使用 `${XDG_RUNTIME_DIR:-$HOME/.local/state}/recording-mcp/recording-mcp-gpu.lock`。
+  embedding 服务在 CUDA 上加载模型与每批推理都持锁，超时返回 503 `GPU busy`。
+- **日常检索**：`DAILY_SEARCH=1` 给 Web 加 `--daily-search`（要求 `SEMANTIC_PROVIDER=openai`，
+  即真实 embedding 服务已就绪且已对该 Profile 建索引）；不加则 Web 默认 v1/raw。MCP/全局默认不变。
+- **worker 阶段**：`WORKER_STAGES` 透传 `--stages`。本机日常部署用
+  `WORKER_STAGES=embed,consolidate`：embedding 之外的抽取类阶段不在此 worker 消费，避免把
+  历史遗留任务重新入队；ASR、候选抽取生成器与简报润色保持关闭，互不影响。
+- **跨会话归纳**：`CONSOLIDATE_PI_PROVIDER` + `CONSOLIDATE_MODEL`（可选
+  `CONSOLIDATE_PI_MODELS_FILE`）选择 Pi 中已有 provider 即启用真实归纳；与显式
+  `CONSOLIDATE_PROVIDER/ENDPOINT/KEY_ENV` 互斥（连显式 `off` 也冲突）；unset 全部归纳变量即
+  off，默认密钥环境名 `CONSOLIDATE_API_KEY` 不构成冲突。归纳生成器与候选抽取 `GENERATOR_*`
+  独立；synthetic 演示需 `ALLOW_SYNTHETIC=1`；自动维护默认关闭，启用需当次同意。
+- 本机（SMART-01）当前已按上述方式以 **systemd 用户服务** 常驻 web/worker/embedding
+  （`127.0.0.1:8788/8789/8790`，user login enabled，worker `Wants` Web——Web 不可用时其余阶段
+  仍降级可用；embedding 服务的 `ExecStartPost` 等待 health ready 并领取共享 GPU 锁）。这是该
+  机器的实际部署，不是仓库提供的安装器；私有配置值不在本文复制。
+
 ## 命令
 
 ```sh

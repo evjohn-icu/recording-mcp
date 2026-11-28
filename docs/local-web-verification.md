@@ -1,5 +1,7 @@
 # 本地 Web 验证与交付记录
 
+本文记录早期本地 Web 版本的验证，以下状态仅适用于该轮执行。当前操作以 [Web 手册](local-web.md) 和 [本机使用说明](local-v2.md) 为准；后续真实模型、跨会话归纳与日常部署证据见 [简报验证记录](memory-highlights-context-brief-validation.md)。原有 FAIL/NOT_RUN 保留，不代表所有后续版本的状态。
+
 本轮用户流程已实现：时间线 → 搜索 → 详情 → 原话证据 → 片段播放 → 带版本纠正 → 历史。
 仓库 HEAD 为 `b43125874f5be73c15d4cc648b08319a62af13eb`；没有回退 HEAD、提交或覆盖原有修改。
 实施前快照 `/tmp/recording-mcp-preimplementation-1uoq2yud`，本次关键修复前完整源码副本

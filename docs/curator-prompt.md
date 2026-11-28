@@ -1,6 +1,8 @@
 # 记忆策展人提示词
 
-[cassociations 文档](associations.md)描述了话题关联建议的工作流与数据模式。本文提供一个可直接使用的策展人提示词：把它作为 agent 的系统提示词或首条消息，agent 据此只读调查记忆库、产出提议 JSON 文件，再交给 `context-associate` 校验入库。使用前提是客户端已按 [运行说明](context-layer-runtime.md) 配置 `context-memory` 的 MCP 工具，且 agent 能写本地文件。
+[associations 文档](associations.md)描述了话题关联建议的工作流与数据模式。本文提供一个可直接使用的策展人提示词，**面向外部 MCP agent 策展命令**（如 `scripts/run-curator.sh`）：把它作为 agent 的系统提示词或首条消息，agent 据此只读调查记忆库、产出提议 JSON 文件，再交给 `context-associate` 校验入库。使用前提是客户端已按 [运行说明](context-layer-runtime.md) 配置 `context-memory` 的 MCP 工具，且 agent 能写本地文件。
+
+内置的 `scripts/curator.py`（worker 自动触发的默认路径）**不走这条提示词、也不读数据库或 MCP**：它读取 worker 构建的封闭候选输入（`CONTEXT_CURATE_INPUT`，见 [associations.md](associations.md) 的“自动触发”与 [processing.md](processing.md) 的策展触发器），对 shortlist 直接提议。本提示词只服务外部 agent 会话式策展；两条路径的提交复核与复核规则相同。
 
 ## 提示词
 

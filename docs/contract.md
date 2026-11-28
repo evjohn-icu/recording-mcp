@@ -1,5 +1,7 @@
 # 事件与工具约定
 
+本文只约定事件原型平面（8 个 `search_events` / `get_timeline` / … 工具及 `get_decision_trail`）。记忆家族的 23 个工具（`ingest_transcript`、`build_context`、`list_consolidations` 等）与 Web 入口是另一套契约，见 [Context Layer 运行链路](context-layer-runtime.md#mcp-工具)；可写模式下同一 `bin/context-memory` 二进制共注册 31 个工具（23 记忆 + 8 事件原型），`--read-only` 只保留 18 + 6 个只读工具。文末的 `get_decision_trail` 由记忆层二进制注册，但读取 profile 的事件平面数据库。Web 入口是 `bin/context-web`（profile 登录，混合检索 REST API）；本地运行、归纳与日常检索默认见 [本机运行说明](local-v2.md) 与 [运行链路](context-layer-runtime.md)。
+
 ## 事件
 
 `ingest_events` 接受 1–500 条事件组成的批次。字段名使用 snake_case，时间使用 RFC 3339；`priority` 为 `high`、`normal` 或 `low`，`confidence` 范围为 0 到 1。

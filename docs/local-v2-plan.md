@@ -1,5 +1,7 @@
 # Local memory v2 execution plan
 
+Historical implementation plan for the baseline below. Current operations, daily search and schema v26 migration are documented in [local-v2.md](local-v2.md) and [deployment.md](productization/deployment.md); subsequent model and consolidation checks are recorded in [the validation log](memory-highlights-context-brief-validation.md). Work ownership, proposed steps and checkboxes below retain their original scope.
+
 Baseline: `59eb934370a46c4ff41c518a8b2a19dbe285ffb5`. Existing worktree was clean.
 
 The accepted scope is local independent password-protected profiles, transcript
