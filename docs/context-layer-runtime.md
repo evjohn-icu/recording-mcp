@@ -75,6 +75,8 @@ MCP `build_context` 可显式选择 `fusion=rrf` 实验，仅支持 v2、非空 
 
 Web 入口是 `bin/context-web`（profile 登录，`/api/search/hybrid` 接受 `retrieval_version`、`mode`、`fusion` 等同名参数，Web 界面没有独立 fusion 控件）。日常档通过 `--daily-search`（要求 `--semantic-provider=openai`）或 `local-start.sh` 的 `DAILY_SEARCH=1` 显式启用：混合检索默认 v2、非 topic 的 hybrid v2 查询默认 rrf，并通过 `capabilities.retrieval` 声明 `default_version=v2`、`daily_search=true`、`default_fusion=rrf`；`daily_search` 与 `default_fusion` 在普通部署省略，`default_version` 恒有值，普通部署为 `v1`，默认组合仍是 `v1` + `hash` + raw。界面 URL 语义：`hybrid=0` 保留明确关闭混合的选择，显式 `v1`/`v3` 优先于日常默认；切换到 topic 筛选或 v1/v3 时请求自动改发 `raw`，即使旧 URL 带着显式 `fusion=rrf`（后端会拒绝该组合）。 [日常检索启用步骤](local-v2.md#日常检索与归纳) · [检索配置](retrieval-quality-v2.md#使用)
 
+上述 hash/raw 是普通混合检索入口的 provider 与融合默认；普通 Web 搜索页默认走 legacy/v1 字面检索（lexical），不会因为配置了语义 provider 就自动启用混合检索。只有显式勾选混合检索或启用日常模式时，页面才默认使用相应混合路径。exact/ANN 则只决定语义分支的向量候选后端，与页面是否启用 hybrid 以及采用 raw/RRF 融合分别配置。
+
 `list_memory_links` 与 `review_memory_link` 服务于关联建议层（见 [associations.md](associations.md)）：提议由 `context-associate` 写入并停留在 `proposed`，只有显式复核才改变状态；确认不代表合并话题。已确认且未失效的关联会作为混合检索的一个排序分支（`retrieval_sources` 含 `confirmed_link`），proposed/rejected 仍然不参与检索。
 
 `analysis_status` 为 `pending` 或 `partial`，不会自动宣称整场沟通已分析完成。空白分句留在原始附件，不计为可检索原话；不自动删除跨分片的重复文字。

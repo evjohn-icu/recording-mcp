@@ -55,6 +55,6 @@ make build
 
 ## 与既有代码的关系
 
-`context-memory` 是独立的会话实验入口，`recording-mcp` 仍是早期事件原型。两个服务有部分同名工具，但输入输出契约不同，应在客户端中使用不同的服务器名称。既有原型数据库不会自动迁移。
+当前 `context-memory` 在同一 MCP 服务中注册记忆家族与事件原型工具，通常只需配置这一个服务。`recording-mcp` 二进制仍保留为早期事件原型入口；若另行运行它，应使用不同的客户端服务器名称区分工具契约。事件平面与会话记忆保留各自的数据布局：Profile 模式分别使用 `plane/events.db` 与 `db/context-memory.db`。打开数据库时会运行对应的 schema migration runner；这不表示会把旧事件原型记录转换或导入为会话转写与记忆。
 
 SQLite 数据库、真实转写、录音以及真实注释文件均放在被忽略的 `data/` 目录。公开分发规则见 [公开发布约定](publication.md)。

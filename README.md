@@ -135,6 +135,8 @@ scripts/local-start.sh home
 
 当前 SQLite schema 为 v26。升级须停写并备份完整 Profile；v26 的清理 capability 会阻止旧二进制执行遗忘、抑制和退休。命令与回滚限制见 [部署与升级](docs/productization/deployment.md#升级)。当前工作站的用户级 Web/worker 与 embedding 服务操作见 [本机运行说明](docs/local-v2.md#日常检索与归纳)；仓库启动器不会自动安装这些 unit。
 
+普通 Web 搜索页默认走 legacy/v1 字面检索（lexical）；上文的 hash/raw 是开启混合检索后采用的 provider 与融合默认。显式 `DAILY_SEARCH=1` 才让页面默认 hybrid/v2/RRF。语义分支使用 SQLite exact 扫描或可选 ANN 是另一项后端配置，不能用它表示页面搜索模式。
+
 ## 本机 GPU 一键启动（WSL2 + 本地 ASR）
 
 Windows 11 + WSL2 的受支持路径是宿主原生 web/worker + `.venv-asr`。先构建、拉取钉住模型，再预检：

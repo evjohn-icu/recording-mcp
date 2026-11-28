@@ -363,3 +363,11 @@ Qwen+RRF 将 3 个 raw 前 12 条未命中的目标带到第 3、2、1 位；剩
 实际执行：Eval 临时校验器检查上述 26 份 Markdown 的本地链接与标题锚点，首次发现部署文档中的两处跨目录路径错误，修正后 170 个链接/锚点全部有效；`bash -n .env.example` 退出 0；`make spec-validate` 退出 0，OpenSpec 17 项通过、297 个场景映射结构有效。原有 requirement 长度警告及 CE04-A3-07、CE04-C3-07、workflow.no-tdd-inference 三个 pending 自动检查仍保留。映射不证明覆盖质量、执行或测试先行。
 
 未运行 Go/Web 测试、构建、浏览器或真实模型；未访问 Profile、私人录音或密钥，未更改运行服务、冻结 ingest-v1、默认检索行为及自动维护范围。
+
+### 文档默认语义与服务关系修正
+
+全面同步提交 `3cf6bc9` 推送后，审阅指出三处仍有歧义的说明，本轮追加修正，不改写已推送历史。普通 Web 搜索页默认走 legacy/v1 字面检索（lexical），日常模式才默认 hybrid/v2/RRF；hash/raw 指普通混合检索入口的 provider/融合默认，SQLite exact 与可选 ANN 则是语义分支的后端配置。README、Web、本地 v2、检索及 MCP 运行说明同步区分这三个层次。
+
+会话记忆入口同时澄清：当前 `context-memory` 在同一 MCP 服务注册记忆和事件工具；早期 `recording-mcp` 仍可独立运行，才需要不同客户端服务名。对应数据库 schema 会自动迁移，但旧事件记录不会因此转换为会话转写与记忆。
+
+修正后重新执行 Eval 临时链接校验：26 份 Markdown、170 个本地链接/锚点全部有效。此次仅改文字，没有重跑应用测试、浏览器、模型或 OpenSpec；前段 OpenSpec 结果属于全面同步时的实际执行记录，不代表本次另行运行。

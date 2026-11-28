@@ -1,6 +1,6 @@
 # Retrieval Quality v2
 
-`retrieval_version` 默认 `v1`，语义 provider 默认使用离线 `hash`。显式选择 `v2` 可使用中文召回、预算前重排和证据充分性评估。`v3` 增加了实验性的证据准入。 [检索 v3](#检索-v3证据准入实验)
+MCP `build_context` 与普通 Web 的混合检索入口默认使用 `retrieval_version=v1`，语义 provider 默认使用离线 `hash`，融合默认 raw。普通 Web 搜索页本身默认走 legacy/v1 字面检索（lexical），需显式开启混合检索；启用 `--daily-search` 后才默认 hybrid/v2/RRF。显式选择 `v2` 可使用中文召回、预算前重排和证据充分性评估。`v3` 增加了实验性的证据准入。 [检索 v3](#检索-v3证据准入实验)
 
 ## 使用
 

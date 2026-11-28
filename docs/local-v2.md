@@ -104,7 +104,9 @@ journalctl --user -u recording-mcp-worldline.service -u recording-mcp-embedding.
 
 ## 检索及验证边界
 
-精确 SQLite 检索是默认路径。可选纯 Go HNSW sidecar 属实验功能，必须通过 `--semantic-index` 显式启用；sidecar 可重建，SQLite 仍是事实源。构建配置/程序不能仅凭一次查询的速度判断 ANN 合格：设计门槛为 exact-oracle recall@10 ≥ .95、recall@40 ≥ .98。见 [`local-v2-retrieval.json`](local-v2-retrieval.json) 和 [`local-v2-retrieval.md`](local-v2-retrieval.md)：100k 的一组设置 recall@10=.735、@40=.633，未过门槛；另一设置只在 10k 得到 1.0；1m ANN 结果未完成。因此不能声称规模 ANN 已达标。报告中的向量算法测量是**内存中合成向量**，不包括 SQLite 过滤、权威状态复核、sidecar 加载、profile 生命周期或端到端 MCP 延迟；全链路性能未知，勿据此承诺响应时间。exact SQLite 查询仍可用且为默认。
+普通 Web 搜索页默认走 legacy/v1 字面检索（lexical）；日常 Web 显式启用 `--daily-search` 后默认 hybrid/v2/RRF。搜索模式与向量后端是不同配置：启用语义分支时，向量候选默认从 SQLite 存储的向量做 exact 扫描，日常 hybrid/v2/RRF 也可使用该后端。可选纯 Go HNSW sidecar 属实验功能，必须通过 `--semantic-index` 显式启用；sidecar 可重建，SQLite 仍是事实源。
+
+不能仅凭一次查询的速度判断 ANN 合格：设计门槛为 exact-oracle recall@10 ≥ .95、recall@40 ≥ .98。见 [`local-v2-retrieval.json`](local-v2-retrieval.json) 和 [`local-v2-retrieval.md`](local-v2-retrieval.md)：100k 的一组设置 recall@10=.735、@40=.633，未过门槛；另一设置只在 10k 得到 1.0；1m ANN 结果未完成。因此不能声称规模 ANN 已达标。报告中的向量算法测量是**内存中合成向量**，不包括 SQLite 过滤、权威状态复核、sidecar 加载、Profile 生命周期或端到端 MCP 延迟；全链路性能未知，勿据此承诺响应时间。
 
 本地 v2 浏览器状态以 [`local-v2-browser-results.json`](local-v2-browser-results.json) 为准：合成 profile 上的纠错重试与冲突合并、事实/归纳冲突、未编辑 sibling 保留、搜索空结果及命中详情、窄屏键盘、forget 完成和 profile retirement 均记录为 PASS。forget 验收来自真实 API 响应：POST 返回 200，tombstone 查询为 `complete`，被遗忘 turn 的 source 查询返回 404。归纳抑制也来自真实 API 响应：POST 返回 `200/complete`，目标归纳消失而来源仍返回 200。待清理列表刷新和 retry 控件使用浏览器脚本注入的合成 pending 条目验证界面恢复；服务端持久化 pending/retry 由独立后端测试覆盖。该报告只使用合成 fixture，当时真实 ASR、embedding/generator provider、云端与真实录音验证均为 `NOT_RUN`。后续真实来源检索、真实模型合成冒烟及日常 Profile 只读 UI/API 检查见 [最新验证记录](memory-highlights-context-brief-validation.md#日常接入2026-11-28)，不能将后续结果回填为早期报告已验证。
 

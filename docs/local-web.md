@@ -12,7 +12,7 @@
 本地 profile，数据库、音频与事件平面都放在 profile 目录内；它与 `--db`/`--audio-dir` 互斥。Docker 部署
 即使用该模式，备份与恢复也按 profile 布局走，见下文。
 
-本手册覆盖 legacy 单库与 Profile 两种模式。日常 Profile 的创建、迁入与启动见 [本机使用说明](local-v2.md)；记忆重点、确定性简报、独立模型润色和跨会话归纳见 [简报运行说明](memory-highlights-context-brief.md)。普通部署仍使用 v1＋hash/raw；显式启用日常检索的配置见下文。
+本手册覆盖 legacy 单库与 Profile 两种模式。日常 Profile 的创建、迁入与启动见 [本机使用说明](local-v2.md)；记忆重点、确定性简报、独立模型润色和跨会话归纳见 [简报运行说明](memory-highlights-context-brief.md)。普通 Web 搜索页默认走 legacy/v1 字面检索（lexical），混合检索需显式开启；此时混合检索的默认语义 provider 为 hash、融合为 raw。显式启用日常检索后，搜索页才默认 hybrid/v2/RRF，配置见下文。
 
 ## 合成演示（推荐的首次检查）
 

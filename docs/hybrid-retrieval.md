@@ -1,6 +1,6 @@
 # 混合检索 v0 设计说明
 
-本文的数据流描述默认 v1。显式启用的 v2 使用中文 token 召回与预算前有界重排，见 [Retrieval Quality v2](retrieval-quality-v2.md)。
+本文的数据流描述普通配置下的 v1 混合检索。普通 Web 搜索页默认走 legacy/v1 字面检索（lexical），显式开启混合检索后才使用本文的融合分支；日常 Web 的 `--daily-search` 将页面默认设为 hybrid/v2/RRF。显式启用的 v2 使用中文 token 召回与预算前有界重排，见 [Retrieval Quality v2](retrieval-quality-v2.md)。
 
 本文件是本轮“混合检索（hybrid retrieval）”的审计与设计契约：先记录改动前各检索面的真实实现，再给出目标数据流、融合公式、降级模式与必须保持的不变量。后续代码必须与本文件一致；改变融合权重或分支语义属于检索语义变更，必须同步更新本文件。
 
