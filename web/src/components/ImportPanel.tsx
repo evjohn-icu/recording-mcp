@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { ApiError, getCapabilities, importRecording } from '../api/client'
-import type { Capabilities } from '../api/types'
+import { useApi } from '../hooks/useApi'
+import { capabilityDiagnostics, capabilityMessage } from '../setup'
+import { useImportDraft } from './ImportDraft'
 
 const ACCEPTED = '.wav,.m4a,.mp3,.aac,.flac,.ogg,.opus'
 
@@ -11,76 +13,85 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-function gpuDetail(caps: Capabilities): string {
-  const parts: string[] = []
-  if (caps.asr.gpu_name) parts.push(caps.asr.gpu_name)
-  if (caps.asr.vram_total_mb > 0) parts.push(`显存 ${Math.round(caps.asr.vram_free_mb / 1024)}/${Math.round(caps.asr.vram_total_mb / 1024)} GiB 空闲`)
-  if (caps.asr.device) parts.push(caps.asr.device)
-  if (caps.asr.error) parts.push(caps.asr.error)
-  return parts.length > 0 ? `：${parts.join('，')}` : ''
-}
-
-function capabilityMessage(caps: Capabilities | null): string {
-  if (!caps) return '正在读取本地能力…'
-  if (caps.asr.available) return `语音转写已就绪（${caps.asr.provider}）`
-  switch (caps.asr.reason) {
-    case 'asr_not_configured':
-      return '未配置 ASR：设置 ASR_PROVIDER=doubao 并提供 VOLC_API_KEY，或使用明确的 fixture 演示模式'
-    case 'worker_offline':
-      return '后台工作进程未运行：启动 worker 后才能转写（可先排队）'
-    case 'worker_asr_mismatch':
-      return '工作进程没有启用该 ASR provider：请让 web 与 worker 使用同一个 ASR_PROVIDER'
-    case 'gpu_unavailable':
-      return `本机 GPU 不可用${gpuDetail(caps)}`
-    case 'model_probe_failed':
-      return `本机 ASR 模型初始化失败${gpuDetail(caps)}`
-    default:
-      return '当前无法转写音频'
+function fallbackAction(code: string): string {
+  switch (code) {
+    case 'asr_unavailable': return '打开转写设置核对转写配置'
+    case 'import_disabled': return '此服务未开启导入，请联系部署者开启录音导入'
+    case 'decoder_unavailable': return '安装 ffmpeg 与 ffprobe 后重试'
+    case 'unsupported_format': return '转换为 WAV、MP3 等支持的格式后再导入'
+    case 'file_too_large': return '压缩音频或分段后再导入'
+    case 'import_conflict': return '同一录音已存在，可在录音列表中查找'
+    case 'empty_file': return '请选择包含音频内容的文件'
+    default: return ''
   }
 }
 
-function errorText(error: unknown): { message: string; action: string } {
+function errorText(error: unknown): { message: string; action: string; guide: boolean } {
   if (error instanceof ApiError) {
     const details = error.details as { action?: string } | undefined
-    return { message: error.message, action: details?.action || '' }
+    const guide = error.code === 'asr_unavailable' || error.code === 'import_disabled'
+    return { message: guide ? error.code === 'asr_unavailable' ? '当前无法导入，请检查语音转写配置' : '此服务未开启录音导入' : error.message, action: guide ? fallbackAction(error.code) : details?.action || fallbackAction(error.code), guide }
   }
-  return { message: error instanceof Error ? error.message : '上传失败', action: '' }
+  return { message: error instanceof Error ? error.message : '上传失败', action: '', guide: false }
 }
 
 export function ImportPanel({ onImported }: { onImported?: () => void }) {
   const navigate = useNavigate()
-  const [caps, setCaps] = useState<Capabilities | null>(null)
-  const [file, setFile] = useState<File | null>(null)
+  const capsQuery = useApi((signal) => getCapabilities(signal), [])
+  const [file, setFile] = useImportDraft()
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [action, setAction] = useState('')
+  const [guideLink, setGuideLink] = useState(false)
+  // Fail closed across rechecks: useApi keeps the previous payload during a
+  // reload, so a recheck click invalidates the old capability immediately,
+  // before the hook's loading effect can run.
+  const [capabilityStale, setCapabilityStale] = useState(false)
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const caps = capsQuery.data ?? null
 
   useEffect(() => {
-    let active = true
-    getCapabilities()
-      .then((value) => { if (active) setCaps(value) })
-      .catch(() => { if (active) setCaps(null) })
-    return () => { active = false }
-  }, [])
+    if (capsQuery.loading) setCapabilityStale(false)
+  }, [capsQuery.loading])
 
-  const configured = caps?.asr.configured ?? false
-  const canUpload = Boolean(file) && configured && !busy
+  // Rechecks only refresh capabilities; the chosen file is kept and nothing is
+  // ever uploaded automatically.
+  function recheck() {
+    setCapabilityStale(true)
+    capsQuery.reload()
+  }
+
+  const importReady = caps?.import?.available === true && !capsQuery.loading && !capsQuery.error && !capabilityStale
+  const canUpload = Boolean(file) && importReady && !busy
   const extension = file ? (file.name.match(/\.[^.]+$/) || [''])[0].toLowerCase() : ''
+  const submitLabel = !importReady || (Boolean(caps?.worker.alive) && Boolean(caps?.asr.available))
+    ? '导入并转写'
+    : caps?.worker.alive ? '导入并等待修复' : '导入并等待处理'
+  const capabilityLine = capsQuery.error
+    ? '无法读取转写状态'
+    : capsQuery.loading ? '正在读取本地能力…' : capabilityMessage(caps)
 
   async function submit() {
-    if (!file || !configured) return
+    if (!file || !importReady || busy) return
     setBusy(true)
     setMessage('')
     setAction('')
+    setGuideLink(false)
     try {
       const result = await importRecording(file)
+      setFile(null)
       onImported?.()
       navigate(`/c/${encodeURIComponent(result.conversation_id)}`)
     } catch (error) {
       const info = errorText(error)
       setMessage(info.message)
       setAction(info.action)
+      if (info.guide) {
+        // Point at the setup guide and refresh the capability probe; the file
+        // stays selected for an explicit resubmit, never a silent retry.
+        setGuideLink(true)
+        recheck()
+      }
     } finally {
       setBusy(false)
     }
@@ -90,7 +101,7 @@ export function ImportPanel({ onImported }: { onImported?: () => void }) {
     <section className="import-panel" data-testid="import-panel">
       <header className="import-panel-header">
         <h2>导入录音</h2>
-        <p className="import-hint" data-testid="import-capability">{capabilityMessage(caps)}</p>
+        <p className="import-hint" data-testid="import-capability">{capabilityLine}</p>
       </header>
       <div className="import-controls">
         <input
@@ -103,6 +114,7 @@ export function ImportPanel({ onImported }: { onImported?: () => void }) {
             setFile(event.target.files?.[0] ?? null)
             setMessage('')
             setAction('')
+            setGuideLink(false)
           }}
         />
         {file && (
@@ -123,19 +135,35 @@ export function ImportPanel({ onImported }: { onImported?: () => void }) {
           aria-busy={busy}
           onClick={() => void submit()}
         >
-          {busy ? '上传中…' : '导入并转写'}
+          {busy ? '上传中…' : submitLabel}
+        </button>
+        <button
+          type="button"
+          className="secondary-button"
+          data-testid="import-recheck"
+          disabled={busy || capsQuery.loading || capabilityStale}
+          onClick={recheck}
+        >
+          重新检查
         </button>
       </div>
-      {!configured && caps && (
-        <p className="import-warning">上传已禁用：{capabilityMessage(caps)}</p>
+      {!capsQuery.loading && !capsQuery.error && caps && !caps.import?.available && <p className="import-warning"><Link to="/settings#transcription">设置语音转写</Link></p>}
+      {(capsQuery.loading || capsQuery.error) && caps?.asr.provider === 'fixture' && <p>演示模式：输出是合成转写</p>}
+      {caps && (
+        <details className="import-diagnostics diagnostics">
+          <summary>诊断详情</summary>
+          <div className="diagnostics-body">
+            <p>{capabilityDiagnostics(caps)}</p>
+            <p>导入前置检查：{caps.import?.available ? '通过' : `未通过${caps.import?.reason ? `（${caps.import.reason}）` : '（未知原因）'}`}</p>
+            {caps.import?.action && <p>服务端建议：{caps.import.action}</p>}
+          </div>
+        </details>
       )}
-      {configured && caps && !caps.worker.alive && (
-        <p className="import-warning">任务会先排队，worker 启动后继续处理。</p>
-      )}
-      {(message || action) && (
+      {(message || action || guideLink) && (
         <p className="note-error" role="alert" data-testid="import-error">
           {message}
           {action && <span className="import-action">下一步：{action}</span>}
+          {guideLink && <Link to="/settings#transcription">打开转写设置</Link>}
         </p>
       )}
     </section>

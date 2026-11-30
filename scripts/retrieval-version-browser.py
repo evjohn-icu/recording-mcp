@@ -21,6 +21,7 @@ async def main():
         page.on('pageerror', lambda e: page_errors.append(str(e)))
         try:
             await page.goto(BASE, wait_until='domcontentloaded')
+            await page.locator('.profile-toolbar, #auth-credential').first.wait_for(timeout=20000)
             if await page.locator('#auth-credential').count():
                 if await page.locator('#auth-profile').count():
                     await page.locator('#auth-profile').select_option('alpha')
@@ -35,6 +36,7 @@ async def main():
             assert initial.status == 200, initial.status
             assert "sufficiency" not in await initial.json()
             initial_url = initial.url
+            assert await page.locator('details.search-advanced').get_attribute('open') is not None
             selector = page.get_by_role('combobox', name='检索版本')
             await selector.wait_for(timeout=10000)
             default_value = await selector.input_value()
@@ -53,6 +55,7 @@ async def main():
             cases.append({'name': 'v2-selection-updates-request-and-url', 'status': 'PASS'})
 
             await page.reload(wait_until='domcontentloaded')
+            assert await page.locator('details.search-advanced').get_attribute('open') is not None
             assert await page.get_by_role('combobox', name='检索版本').input_value() == 'v2'
             cases.append({'name': 'v2-selection-restores-from-url', 'status': 'PASS'})
             assert not page_errors, '; '.join(page_errors)

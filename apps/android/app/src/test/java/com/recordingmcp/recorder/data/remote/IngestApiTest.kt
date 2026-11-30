@@ -72,6 +72,23 @@ class IngestApiTest {
     }
 
     @Test
+    fun `pair decodes expired consumed and rate limited responses`() {
+        val client = api(token = null)
+        for ((status, code) in listOf(400 to "pairing_code_expired", 400 to "pairing_code_invalid", 429 to "rate_limited")) {
+            enqueueJson("""{"error":{"code":"$code","message":"pairing failed"}}""", code = status)
+            val error = assertThrows(ApiError::class.java) {
+                runBlocking { client.pair("A".repeat(32), "Test device") }
+            }
+            assertEquals(status, error.status)
+            assertEquals(code, error.code)
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/v1/devices/pair", request.path)
+            assertNull(request.getHeader("Authorization"))
+        }
+    }
+
+    @Test
     fun `authenticated requests carry ingest version and bearer token`() = runBlocking {
         enqueueJson("""{"recording_id":"r1","state":"recording","created_at":"2026-10-14T00:00:00Z","duplicate":false}""")
         enqueueJson("""{"state":"complete","total_chunks":2,"total_samples":32000,"durable":true}""")

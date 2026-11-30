@@ -261,13 +261,39 @@ func (s *Server) wrap(next http.Handler) http.Handler {
 	})
 }
 
+type importCapability struct {
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+	Action    string `json:"action,omitempty"`
+}
+
+type capabilitiesResponse struct {
+	app.Capabilities
+	Import importCapability `json:"import"`
+}
+
 func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	caps, err := s.svc.Capabilities(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errorBody{Error: errorDetail{Code: app.CodeInternal, Message: err.Error()}})
 		return
 	}
-	writeJSON(w, http.StatusOK, caps)
+	response := capabilitiesResponse{Capabilities: caps}
+	if s.importer == nil {
+		detail := importDisabledDetail()
+		response.Import.Reason = detail.Code
+		response.Import.Action, _ = detail.Details["action"].(string)
+	} else if err := s.importer.ImportReadiness(); err != nil {
+		var detail *ingest.Error
+		if !errors.As(err, &detail) {
+			writeJSON(w, http.StatusInternalServerError, errorBody{Error: errorDetail{Code: app.CodeInternal, Message: "internal error"}})
+			return
+		}
+		response.Import.Reason, response.Import.Action = detail.Code, detail.Action
+	} else {
+		response.Import.Available = true
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) handleAuthInfo(w http.ResponseWriter, _ *http.Request) {

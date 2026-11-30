@@ -86,6 +86,7 @@ def package(status: str, item: dict, ev: dict, gaps: list[dict], evidence_refs: 
 def capabilities_body(v3_available: bool) -> dict:
     return {
         "version": "beta",
+        "import": {"available": True},
         "asr": {
             "provider": "qwen", "configured": True, "worker_available": True,
             "available": True, "gpu_name": "Synthetic GPU", "vram_total_mb": 8192,
@@ -283,10 +284,11 @@ async def test_explicit_v3_capabilities(page, check, state, hybrid_log) -> None:
     status = await page.get_by_test_id("sufficiency-status").inner_text()
     check("v3-unavailable-unknown-label", status == "无法判定", status)
     check("v3-unavailable-empty-evidence", await page.get_by_test_id("sufficiency-evidence").count() == 0)
+    await page.get_by_test_id('sufficiency-panel').locator('details > summary').click()
     degraded = await page.locator(".sufficiency-degraded").inner_text()
     reason = PACKAGES["v3-unavailable-case"]["degrade_reason"]
     check("v3-unavailable-degraded-message", reason in degraded, degraded)
-    await page.locator("details.diagnostics summary").click()
+    await page.locator('details.search-advanced details.diagnostics > summary').click()
     diagnostics = await page.locator(".diagnostics-gaps").inner_text()
     check("v3-unavailable-diagnostics-gap", "admission_unavailable" in diagnostics, diagnostics)
     value, options = await select_state()

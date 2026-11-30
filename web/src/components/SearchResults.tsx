@@ -9,8 +9,9 @@ function offsetLabel(milliseconds: number | null): string {
 function reasonLabel(why: string): string {
   if (why === 'note') return 'AI 归纳检索命中'
   if (why === 'turn') return '原始转写检索命中'
-  if (/hybrid|semantic|lexical|rerank/i.test(why)) return '混合检索相关结果（不代表包含精确词语）'
-  return `检索相关结果：${why}`
+  if (/hybrid|semantic|rerank/i.test(why)) return '语义或混合检索相关结果（不代表包含精确词语）'
+  if (/lexical|keyword|text.*match/i.test(why)) return '关键词匹配'
+  return '相关内容'
 }
 
 export function SearchResults({ hits }: { hits: SearchHit[] }) {

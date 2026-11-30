@@ -76,16 +76,19 @@ app/src/main/java/com/recordingmcp/recorder/
 ## 配对与凭据
 
 1. 管理员在服务端 `POST /v1/admin/pairing-codes` 签发 32 位 base32 配对码（TTL 默认 15 min，一次性）。
-2. App 设置页输入服务地址 + 配对码 → `POST /v1/devices/pair` 换取 `dev_*` 设备 ID 与 token。
-3. token 保存在 app 私有 SharedPreferences（自托管单用户场景可接受；升级路径 EncryptedSharedPreferences）。APK 内不含 ASR key、管理 token 或 R2 凭据。
+2. Web `/settings#pairing` 输入采集服务 HTTPS origin（不是本地 Web 地址）和裸码/签发 JSON，本地生成二维码；管理 token 仍只在终端使用。二维码包装仅含 `kind`、`v`、`server`、`code`，不属于 ingest-v1 报文；共享合成边缘案例见 `fixtures/pairing/qr-v1.json`。
+3. 未配对 App 可扫码或手填。扫码只预填服务地址和一次性码，显示“尚未连接”的确认卡；用户点击“配对”才向当前草稿地址发 `POST /v1/devices/pair`。取消、拒绝相机或无效二维码保留手填草稿；不会自动消费或重试一次性码。到期与已消费由服务端判断。
+4. 配对成功后一次 SharedPreferences 更新原子保存地址、设备 ID 与 token；已配对地址只读。先“撤销本地凭据”才能换地址，云端设备仍须管理面另行撤销。失败不保存候选地址，输入保留供处理。APK 内不含 ASR key、管理 token 或 R2 凭据。
+
+手填保留完整配对码草稿，不截断粘贴内容。提交前与扫码复用完整 32 位 base32 校验，只规范化首尾空白与字母大小写；超长、短码或内部非法字符会禁用“配对”并提示修正。
 
 ## 权限与隐私
 
-仅声明 `RECORD_AUDIO`、`POST_NOTIFICATIONS`、`INTERNET`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MICROPHONE`。录音文件存于 app 私有目录，导出走 FileProvider/SAF；删除 = 本地清除 + 云端 `DELETE /v1/recordings/{id}`（离线置 `DELETE_PENDING` 由 Reconcile 重试）。
+显式声明 `RECORD_AUDIO`、`CAMERA`、`POST_NOTIFICATIONS`、`INTERNET`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MICROPHONE`；相机 feature 为可选，仅点击扫码时由扫描 Activity 请求相机权限，无相机仍可手填。未新增存储权限或放开全局明文网络。录音文件存于 app 私有目录，导出走 FileProvider/SAF；删除 = 本地清除 + 云端 `DELETE /v1/recordings/{id}`（离线置 `DELETE_PENDING` 由 Reconcile 重试）。
 
 ## 已知限制（如实声明）
 
-- **真机场景未验证**（本轮 Scenario G = NOT_RUN）：无可用设备，`adb devices` 为空；已验证的只有 JVM 单测与 debug APK 构建。
+- **真机场景未验证**（Scenario G 与本轮扫码矩阵均为 NOT_RUN）：历史未发现设备；本轮默认与隔离端口的 adb 探测均超时，未取得可运行设备证据。JVM 单测与 APK 构建不证明相机授权、取景或实际扫码成功；本轮构建结果见 [易用性执行记录](product-usability-verification.md)。
 - 不做开机自启 / 隐藏录音：Android 15+ 平台限制后台启动麦克风前台服务，服务仅由用户前台点击启动。
 - 上传依赖 WorkManager 网络约束（`CONNECTED` / `wifiOnly` 时 `UNMETERED`），锁屏/断网由已持久化分块 + 恢复协调兜底。
 - Room schema 已导出（`app/schemas/.../1.json`），后续迁移必须保持兼容。
@@ -98,3 +101,5 @@ app/src/main/java/com/recordingmcp/recorder/
 4. `adb shell cmd jobscheduler run -f com.recordingmcp.recorder 999`（或直接锁屏等待）触发上传；服务端 `GET /v1/recordings/{id}` 确认 chunk 与 finish。
 5. 断网（飞行模式）录音 → 恢复网络 → 观察 Reconcile/UploadWorker 补传；服务端核对 `total_chunks` 无缺口。
 6. 杀进程（`adb shell am force-stop`）→ 重开 App → 录音列表状态完整（Room 已持久化分块不丢失）。
+
+扫码配对实机矩阵（均须合成一次性码，当前 NOT_RUN）：首次相机授权、拒绝后手填、取消扫描、无效码、扫码后未确认时零配对请求、确认成功与重开持久状态、已消费/过期/断网错误且不保存候选地址。至少一台带相机设备完成真实取景和屏幕二维码识别后才可记录通过。

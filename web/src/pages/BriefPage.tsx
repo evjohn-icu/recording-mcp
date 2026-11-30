@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ApiError, getTopics, listConversations } from '../api/client'
+import { useSearchParams } from 'react-router-dom'
+import { ApiError, getConversation, getTopics, listConversations } from '../api/client'
+import { briefScopeSeedFromParams, type BriefScopeSeed } from '../api/brief-scope'
+import { assertionStateLabel, sourceStateLabel } from '../api/brief-state'
 import { getBriefPolishConfig, listBriefPeople, polishBrief, previewBrief, type BriefRequest, type BriefResult, type PolishResponse } from '../api/brief'
 import { createConsolidation, deleteConsolidation, getConsolidation, listConsolidations, refreshConsolidation, updateConsolidationAutoMaintain, type ConsolidationRequest, type ConsolidationView } from '../api/consolidations'
 import { exportBriefMarkdown, type BriefMarkdownFormat } from '../api/brief-markdown'
@@ -7,6 +10,8 @@ import { useApi } from '../hooks/useApi'
 import { useAudio } from '../components/AudioBar'
 
 type ScopePickerKind = 'person' | 'topic' | 'conversation' | 'project'
+type ConversationOption = { conversation_id: string; title: string }
+const scopeLabels = { person: '人物', topic: '主题', conversation: '会话', project: '项目' }
 
 const sectionLabels: Record<string, string> = {
   background: '背景', previous_discussions: '过往讨论', follow_up_candidates: '待跟进候选', changes_conflicts: '变化与冲突', unknowns: '未知事项',
@@ -19,17 +24,17 @@ function consolidationStatusLabel(status: string, stale?: boolean): string {
   switch (status) {
     case 'empty': return '未生成'
     case 'pending': return '生成中'
-    case 'ready': return '已生成（proposed）'
+    case 'ready': return `已生成（${assertionStateLabel('proposed')}）`
     case 'failed': return '生成失败'
-    default: return status
+    default: return '状态未知'
   }
 }
 function consolidationScopeLabel(request: ConsolidationRequest): string {
   const scope = request.scope
   const ids = [...(scope.person_ids ?? []), ...(scope.topic_ids ?? []), ...(scope.conversation_ids ?? [])]
-  const kindLabels: Record<string, string> = { person: '人物', topic: '主题', conversation: '会话', project: '项目' }
+  const kindLabel = scopeLabels[scope.kind]
   const shown = ids.slice(0, 3).join('、') + (ids.length > 3 ? ` 等 ${ids.length} 项` : '')
-  return `跨会话归纳 · ${kindLabels[scope.kind] || scope.kind}（${shown || '未指定'}）`
+  return `跨会话归纳 · ${kindLabel}（${shown || '未指定'}）`
 }
 function consolidationErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
@@ -42,13 +47,66 @@ function consolidationErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback
 }
 
+function GapSummary({ gaps }: { gaps: BriefResult['gaps'] }) {
+  if (!gaps.length) return null
+  const messages: Record<string, string> = {
+    empty_section: '部分栏目没有当前来源', unknown_time_excluded: '部分来源的录音时间未知，已从日期范围中排除',
+    source_scan_cap: '已达到来源扫描上限', evidence_budget: '证据数量已达到上限',
+    scope_or_budget: '部分符合范围的轮次未纳入', byte_budget: '结果大小已达到上限',
+  }
+  const descriptions = [...new Set(gaps.map((gap) => messages[gap.kind] || '部分资料存在缺口'))]
+  return <p>数据缺口（{gaps.length}） · {descriptions.join(' · ')}</p>
+}
+
+function GapDetails({ gaps }: { gaps: BriefResult['gaps'] }) {
+  return gaps.length > 0 && <ul>{gaps.map((gap, index) => <li key={index}>{gap.kind}：{gap.detail}</li>)}</ul>
+}
+
 export function BriefPage() {
-  const conversations = useApi((signal) => listConversations({ limit: 100 }, signal), [])
+  const [params] = useSearchParams()
+  return <BriefForm key={params.toString()} seed={briefScopeSeedFromParams(params)} />
+}
+
+function BriefForm({ seed }: { seed: BriefScopeSeed }) {
+  const [initialScope] = useState(seed)
+  const [cursor, setCursor] = useState<string>()
+  const [loadedPages, setLoadedPages] = useState<ConversationOption[]>([])
+  const conversations = useApi((signal) => listConversations({ limit: 100, cursor }, signal), [cursor])
+  const [sourceWarning, setSourceWarning] = useState(seed.error || '')
+  const [deniedIds, setDeniedIds] = useState<string[]>([])
+  const [seedOptions, setSeedOptions] = useState<ConversationOption[]>([])
+  const [unresolvedIds, setUnresolvedIds] = useState(initialScope.conversationIds)
+  const [checkSources, setCheckSources] = useState(0)
+  const [checkingSources, setCheckingSources] = useState(initialScope.conversationIds.length > 0)
   const people = useApi(() => listBriefPeople(), [])
   const topics = useApi((signal) => getTopics(undefined, signal), [])
-  const [kind, setKind] = useState<ScopePickerKind>('conversation')
-  const [conversationIds, setConversationIds] = useState<string[]>([])
-  const [topicIds, setTopicIds] = useState<string[]>([])
+  const [kind, setKind] = useState<ScopePickerKind>(seed.kind)
+  const [conversationIds, setConversationIds] = useState(seed.conversationIds)
+  const [topicIds, setTopicIds] = useState(seed.topicIds)
+  useEffect(() => {
+    if (!initialScope.conversationIds.length) return
+    const controller = new AbortController()
+    setCheckingSources(true)
+    void Promise.allSettled(initialScope.conversationIds.map((id) => getConversation(id, controller.signal))).then((responses) => {
+      if (controller.signal.aborted) return
+      const available: ConversationOption[] = [], denied: string[] = [], unresolved: string[] = []
+      responses.forEach((response, index) => {
+        const id = initialScope.conversationIds[index]
+        if (response.status === 'fulfilled') available.push({ conversation_id: id, title: response.value.title })
+        else if (response.reason instanceof ApiError && [403, 404, 410].includes(response.reason.status)) denied.push(id)
+        else unresolved.push(id)
+      })
+      setSeedOptions(available)
+      setDeniedIds(denied)
+      setUnresolvedIds(unresolved)
+      if (denied.length) {
+        setConversationIds((selected) => selected.filter((id) => !denied.includes(id)))
+        setSourceWarning('来源不可用或无权访问')
+      }
+      setCheckingSources(false)
+    })
+    return () => controller.abort()
+  }, [initialScope, checkSources])
   const [personIdsText, setPersonIdsText] = useState('')
   const [after, setAfter] = useState('')
   const [before, setBefore] = useState('')
@@ -81,7 +139,13 @@ export function BriefPage() {
   const [createWithAuto, setCreateWithAuto] = useState(false)
   const consolidationPoll = useRef<number | null>(null)
   const consolidationDetailAbort = useRef<AbortController | null>(null)
+  const formMounted = useRef(true)
   const consolidationDetailGeneration = useRef(0)
+  const consolidationPanel = useRef<HTMLDetailsElement>(null)
+  const pendingConsolidation = consolidations.some((view) => view.status === 'pending' || view.status === 'failed')
+  useEffect(() => {
+    if (consolidationPanel.current && (consolidationBusy || consolidationError || selectedConsolidationId || pendingConsolidation)) consolidationPanel.current.open = true
+  }, [consolidationBusy, consolidationError, selectedConsolidationId, pendingConsolidation])
   const audio = useAudio()
   const evidenceById = useMemo(() => new Map((result?.evidence ?? []).map((item) => [item.id, item])), [result])
   useEffect(() => {
@@ -105,14 +169,19 @@ export function BriefPage() {
       })
     return () => controller.abort()
   }, [])
-  useEffect(() => () => {
-    consolidationDetailAbort.current?.abort()
-    if (consolidationPoll.current !== null) { window.clearTimeout(consolidationPoll.current); consolidationPoll.current = null }
+  useEffect(() => {
+    formMounted.current = true
+    return () => {
+      formMounted.current = false
+      consolidationDetailAbort.current?.abort()
+      if (consolidationPoll.current !== null) window.clearTimeout(consolidationPoll.current)
+    }
   }, [])
   function stopConsolidationPoll() {
     if (consolidationPoll.current !== null) { window.clearTimeout(consolidationPoll.current); consolidationPoll.current = null }
   }
   function scheduleConsolidationPoll(id: string, attempt: number) {
+    if (!formMounted.current) return
     stopConsolidationPoll()
     consolidationPoll.current = window.setTimeout(() => { void loadConsolidationDetail(id, attempt + 1) }, 1500)
   }
@@ -122,6 +191,7 @@ export function BriefPage() {
     consolidationDetailGeneration.current++
   }
   async function loadConsolidationDetail(id: string, attempt = 0) {
+    if (!formMounted.current) return
     cancelConsolidationDetail()
     if (attempt === 0 && id !== selectedConsolidationId) { setGenerateConsent(false); setConsolidationDetail(null) }
     setSelectedConsolidationId(id)
@@ -145,6 +215,8 @@ export function BriefPage() {
     }
   }
   async function createConsolidationRegistration() {
+    if (!scopeReady || consolidationBusy || busy) return
+    if (createWithAuto && !autoMaintainConsent) { setConsolidationError('启用自动维护前，请先勾选自动维护同意。'); return }
     setConsolidationBusy(true); setConsolidationError(''); setConsolidationStatus('')
     cancelConsolidationDetail()
     try {
@@ -245,7 +317,9 @@ export function BriefPage() {
     setPolishBusy(false)
   }, [kind, conversationIds, topicIds, personIdsText, after, before])
   async function submit(event: React.FormEvent) {
-    event.preventDefault(); setBusy(true); setError(''); setCopyStatus(''); setPolishResult(null); setPolishError(''); setPolishConsent(false); setPolishBusy(false); polishGeneration.current += 1; polishAbort.current?.abort()
+    event.preventDefault()
+    if (!scopeReady || busy) return
+    setBusy(true); setError(''); setCopyStatus(''); setPolishResult(null); setPolishError(''); setPolishConsent(false); setPolishBusy(false); polishGeneration.current += 1; polishAbort.current?.abort()
     const generation = ++previewGeneration.current
     previewAbort.current?.abort()
     const controller = new AbortController(); previewAbort.current = controller
@@ -276,36 +350,98 @@ export function BriefPage() {
     } catch (e) { if (!controller.signal.aborted && generation === polishGeneration.current) setPolishError(e instanceof Error ? e.message : '润色请求失败；确定性简报仍可使用。') }
     finally { if (generation === polishGeneration.current) setPolishBusy(false) }
   }
-  const convs = conversations.data?.items ?? []
+  const convs = useMemo(() => {
+    const byId = new Map<string, ConversationOption>()
+    for (const option of [...loadedPages, ...(conversations.data?.items ?? []), ...seedOptions]) {
+      if (!deniedIds.includes(option.conversation_id)) byId.set(option.conversation_id, option)
+    }
+    return [...byId.values()]
+  }, [loadedPages, conversations.data, seedOptions, deniedIds])
   const topicItems = topics.data?.topics ?? []
+  const usesConversations = kind === 'conversation' || kind === 'project'
+  const usesTopics = kind === 'topic' || kind === 'project'
+  const missingTopics = topics.data && !topics.loading && !topics.error ? topicIds.filter((id) => !topicItems.some((topic) => topic.id === id)) : []
+  const hasSelection = (usesConversations && conversationIds.length > 0) || (usesTopics && topicIds.length > 0) || (kind === 'person' && ids(personIdsText).length > 0)
+  const needsConversationCheck = usesConversations && conversationIds.some((id) => unresolvedIds.includes(id))
+  const needsTopicCheck = usesTopics && topicIds.length > 0 && (topics.loading || topics.error || !topics.data || missingTopics.length > 0)
+  const scopeReady = hasSelection && !sourceWarning && !needsConversationCheck && !needsTopicCheck
+  const scopeNames = result ? [
+    ...(result.scope.person_ids ?? []).map((id) => people.data?.people.find((person) => person.id === id)?.label || id),
+    ...(result.scope.topic_ids ?? []).map((id) => topicItems.find((topic) => topic.id === id)?.title || id),
+    ...(result.scope.conversation_ids ?? []).map((id) => convs.find((conv) => conv.conversation_id === id)?.title || id),
+  ] : []
   return <section className="page brief-page">
     <header className="page-header"><h1>记忆简报</h1><p className="page-subtitle">根据已保存的转写与归纳生成可核对的预览；断言不会自动升级为已确认事实。</p></header>
     <form className="temporal-form" onSubmit={(e) => void submit(e)}>
       <label>范围类型<select value={kind} onChange={(e) => setKind(e.target.value as ScopePickerKind)}>{[['person','人物'],['topic','主题'],['conversation','会话'],['project','项目（主题与会话）']].map(([v,l]) => <option value={v} key={v}>{l}</option>)}</select></label>
-      {(kind === 'conversation' || kind === 'project') && <fieldset><legend>{kind === 'project' ? '项目内会话' : '会话'}</legend>{convs.map((c) => <label className="toggle-label" key={c.conversation_id}><input type="checkbox" checked={conversationIds.includes(c.conversation_id)} onChange={() => toggleId(conversationIds, c.conversation_id, setConversationIds)} />{c.title || c.conversation_id}</label>)}{conversations.loading && <p role="status">正在加载会话…</p>}{conversations.error && <p role="alert" className="note-error">会话列表加载失败。</p>}{!conversations.loading && !conversations.error && !convs.length && <p>没有可选择的会话。</p>}</fieldset>}
-      {(kind === 'topic' || kind === 'project') && <fieldset><legend>主题</legend>{topicItems.map((t) => <label className="toggle-label" key={t.id}><input type="checkbox" checked={topicIds.includes(t.id)} onChange={() => toggleId(topicIds, t.id, setTopicIds)} />{t.title}</label>)}{topics.loading && <p role="status">正在加载主题…</p>}{topics.error && <p role="alert" className="note-error">主题列表加载失败。</p>}{!topics.loading && !topics.error && !topicItems.length && <p>没有可选择的主题。</p>}</fieldset>}
-      {kind === 'person' && <fieldset><legend>当前已确认关联的人物</legend>{people.data?.people.map((p) => <label className="toggle-label" key={p.id}><input type="checkbox" checked={ids(personIdsText).includes(p.id)} onChange={() => setPersonIdsText((prev) => ids(prev).includes(p.id) ? ids(prev).filter((x) => x !== p.id).join(', ') : [...ids(prev), p.id].join(', '))} />{p.label}</label>)}{!people.data?.people.length && <p>没有当前有效的已确认人物关联。</p>}<label>人物 ID（逗号分隔）<input value={personIdsText} onChange={(e) => setPersonIdsText(e.target.value)} placeholder="person-…" /></label></fieldset>}
+      {sourceWarning && <p className="note-error" role="alert">{sourceWarning}</p>}
+      {usesConversations && <fieldset><legend>{kind === 'project' ? '项目内会话' : '会话'}</legend>
+        {convs.map((c) => <label className="toggle-label" key={c.conversation_id}><input type="checkbox" checked={conversationIds.includes(c.conversation_id)} onChange={(event) => {
+          if (event.target.checked) setSourceWarning('')
+          toggleId(conversationIds, c.conversation_id, setConversationIds)
+        }} />{c.title || c.conversation_id}</label>)}
+        {conversations.loading && <p role="status">正在加载会话…</p>}
+        {conversations.error && <p role="alert">会话列表加载失败。<button type="button" onClick={conversations.reload}>重试加载会话</button></p>}
+        {!conversations.loading && !conversations.error && conversations.data?.next_cursor && <button type="button" onClick={() => {
+          setLoadedPages(convs)
+          setCursor(conversations.data?.next_cursor)
+        }}>加载更多会话</button>}
+        {needsConversationCheck && (checkingSources ? <p role="status">正在核对所选会话…</p> : <p role="alert">无法读取所选会话。<button type="button" onClick={() => setCheckSources((attempt) => attempt + 1)}>重试读取会话</button></p>)}
+        {!conversations.loading && !conversations.error && !convs.length && !needsConversationCheck && <p>没有可选择的会话。</p>}
+      </fieldset>}
+      {usesTopics && <fieldset><legend>主题</legend>
+        {topicItems.map((t) => <label className="toggle-label" key={t.id}><input type="checkbox" checked={topicIds.includes(t.id)} onChange={(event) => {
+          if (event.target.checked) setSourceWarning('')
+          toggleId(topicIds, t.id, setTopicIds)
+        }} />{t.title}</label>)}
+        {topics.loading && <p role="status">正在加载主题…</p>}
+        {topics.error && <p role="alert">主题列表加载失败。<button type="button" onClick={topics.reload}>重试读取主题</button></p>}
+        {missingTopics.length > 0 && <div><p role="alert">来源不可用，请移除缺失的主题或重试。</p>
+          {missingTopics.map((id) => <label key={id}><input type="checkbox" checked onChange={() => toggleId(topicIds, id, setTopicIds)} />不可用主题 {id}</label>)}
+          <button type="button" onClick={topics.reload}>重试读取主题</button>
+        </div>}
+        {!topics.loading && !topics.error && !topicItems.length && <p>没有可选择的主题。</p>}
+      </fieldset>}
+      {kind === 'person' && <fieldset><legend>当前已确认关联的人物</legend>
+        {people.data?.people.map((p) => <label className="toggle-label" key={p.id}><input type="checkbox" checked={ids(personIdsText).includes(p.id)} onChange={(event) => {
+          if (event.target.checked) setSourceWarning('')
+          toggleId(ids(personIdsText), p.id, (next) => setPersonIdsText(next.join(', ')))
+        }} />{p.label}</label>)}
+        {!people.data?.people.length && <p>没有当前有效的已确认人物关联。</p>}
+        <details><summary>高级范围设置</summary><label>人物 ID（逗号分隔）<input value={personIdsText} onChange={(event) => {
+          if (ids(event.target.value).length) setSourceWarning('')
+          setPersonIdsText(event.target.value)
+        }} placeholder="person-…" /></label></details>
+      </fieldset>}
       <div className="filter-row"><label>开始时间<input type="datetime-local" value={after} onChange={(e) => setAfter(e.target.value)} /></label><label>结束时间<input type="datetime-local" value={before} onChange={(e) => setBefore(e.target.value)} /></label></div>
-      <button type="submit" disabled={busy}>{busy ? '生成中…' : '生成简报预览'}</button>
+      {!hasSelection && <p>先选择至少一个来源</p>}
+      <button type="submit" disabled={busy || !scopeReady}>{busy ? '生成中…' : '生成简报预览'}</button>
     </form>
     {error && <p role="alert" className="note-error">{error}</p>}
     {result && <section className="brief-result" aria-label="简报预览"><header><h2>简报预览</h2><div className="turn-actions"><label>导出格式<select aria-label="Markdown 导出格式" value={format} onChange={(e) => setFormat(e.target.value as BriefMarkdownFormat)}><option value="compact">精简</option><option value="detailed">详细</option></select></label><button type="button" className="secondary-button" onClick={() => void copyMarkdown()}>复制 Markdown</button><button type="button" className="secondary-button" onClick={downloadMarkdown}>下载 .md</button></div></header>
-      {draftIsStale && <p className="status-badge" role="status">表单已修改；下方仍是快照 {result.snapshot_id} 的已保存结果。重新生成后才会更新。</p>}
+      {draftIsStale && <p className="status-badge" role="status">表单已修改；下方仍是上次生成的结果。重新生成后才会更新。</p>}
       {copyStatus && <p className="page-subtitle" role="status">{copyStatus}</p>}
-      <p>快照 {result.snapshot_id} · 已选择 {result.coverage.selected_turns} / {result.coverage.eligible_turns} 个轮次 · {result.truncated ? '结果已截断' : '完整返回'} · {result.degraded ? '部分数据不可用' : '数据状态正常'}</p>
-      {Object.entries(result.sections).map(([key, entries]) => <section key={key}><h3>{sectionLabels[key] || key}</h3>{entries.length ? entries.map((entry) => <article className="note-card" key={entry.id}><p>{entry.text} {entry.text_truncated && <span className="status-badge">节选已截断</span>}</p><p className="page-subtitle">来源：{entry.source_state} · 断言：{entry.assertion_state}</p>
+      <p>范围：{scopeLabels[result.scope.kind]} · {scopeNames.join('、')}{savedRequest?.started_after && ` · 自 ${savedRequest.started_after}`}{savedRequest?.started_before && ` · 至 ${savedRequest.started_before}`}</p>
+      <p>已选择 {result.coverage.selected_turns} / {result.coverage.eligible_turns} 个轮次 · 笔记 {result.coverage.selected_notes} · 未纳入轮次 {result.coverage.omitted_turns} · 未纳入笔记 {result.coverage.omitted_notes} · {result.truncated ? '结果已截断' : '完整返回'}{result.degraded && ' · 部分资料存在缺口'}</p>
+      {Object.entries(result.sections).map(([key, entries]) => <section key={key}><h3>{sectionLabels[key] || key}</h3>{entries.length ? entries.map((entry) => <article className="note-card" key={entry.id}><p>{entry.text} {entry.text_truncated && <span className="status-badge">节选已截断</span>}</p><p className="page-subtitle">{sourceStateLabel(entry.source_state)} · {assertionStateLabel(entry.assertion_state)}</p>
         {entry.evidence_ids.length > 0 && <button type="button" className="link-button" onClick={() => setOpenEvidence((s) => ({ ...s, [entry.id]: !s[entry.id] }))}>{openEvidence[entry.id] ? '收起证据' : `查看证据（${entry.evidence_ids.length}）`}</button>}
-        {openEvidence[entry.id] && entry.evidence_ids.map((id) => { const ev = evidenceById.get(id); return ev ? <blockquote key={id}>{ev.text}<div className="turn-actions"><button type="button" className="secondary-button" onClick={() => audio.play(ev.turn_id)}>播放证据</button><span>{ev.source_state}</span></div></blockquote> : <p key={id}>证据 {id} 不在当前返回中</p> })}
-      </article>) : <p className="page-subtitle">暂无条目</p>}</section>)}
+        {openEvidence[entry.id] && entry.evidence_ids.map((id) => { const ev = evidenceById.get(id); return ev ? <blockquote key={id}>{ev.text}<div className="turn-actions"><button type="button" className="secondary-button" onClick={() => audio.play(ev.turn_id)}>播放证据</button><span>{sourceStateLabel(ev.source_state)}</span></div></blockquote> : <p key={id}>证据不在当前返回中</p> })}
+      </article>) : <p className="page-subtitle">栏目没有当前来源</p>}</section>)}
       <section><h3>证据（{result.evidence.length}）</h3>{result.evidence.map((ev) => <article className="note-card" key={ev.id}>
-        <p>{ev.text} {ev.text_truncated && <span className="status-badge">节选已截断</span>}</p><p className="page-subtitle">来源状态：{ev.source_state} · 轮次：{ev.turn_id}{ev.global_start_ms != null ? ` · ${ev.global_start_ms} ms` : ''}</p>
+        <p>{ev.text} {ev.text_truncated && <span className="status-badge">节选已截断</span>}</p><p className="page-subtitle">{sourceStateLabel(ev.source_state)}</p>
         <p className="page-subtitle">录音时间：{ev.started_at || '未知'}</p>
-        {ev.transcript_revision && <p className="page-subtitle">转写修订：{ev.transcript_revision}</p>}
-        {ev.source_attachment_id && <p className="page-subtitle">来源附件：{ev.source_attachment_id}</p>}
-        {ev.provenance && <details><summary>来源说明</summary><p>{ev.provenance}</p></details>}
         <div className="turn-actions"><button type="button" className="secondary-button" onClick={() => audio.play(ev.turn_id, { startMs: ev.global_start_ms ?? null, endMs: ev.global_end_ms ?? null })}>播放证据</button><a href={`/c/${encodeURIComponent(ev.conversation_id)}?item=${encodeURIComponent(ev.turn_id)}`}>打开完整来源</a></div>
       </article>)}</section>
-      {result.gaps.length > 0 && <section><h3>数据缺口</h3><ul>{result.gaps.map((gap, i) => <li key={`${gap.kind}-${i}`}>{gap.kind}：{gap.detail}</li>)}</ul></section>}
+      <GapSummary gaps={result.gaps} />
+      <details><summary>来源与技术详情</summary><p>快照 {result.snapshot_id}</p>
+        {Object.values(result.sections).flat().map((entry) => <p key={entry.id}>条目 {entry.id} · {entry.source_state} · {entry.assertion_state} · 证据 {entry.evidence_ids.join('、') || '无'}</p>)}
+        {result.evidence.map((ev) => <div key={ev.id}><p>证据 {ev.id} · {ev.source_state} · 轮次 {ev.turn_id}{ev.global_start_ms != null && ` · ${ev.global_start_ms} ms`}</p>
+          {ev.transcript_revision && <p>转写修订：{ev.transcript_revision}</p>}
+          {ev.source_attachment_id && <p>来源附件：{ev.source_attachment_id}</p>}
+          {ev.provenance && <p>来源说明：{ev.provenance}</p>}
+        </div>)}
+        <GapDetails gaps={result.gaps} />
+      </details>
       <section className="brief-polish" aria-labelledby="brief-polish-title"><h3 id="brief-polish-title">可选 AI 润色</h3>
         {polishConfig.loading ? <p role="status">正在读取润色服务状态…</p> : !polishConfig.enabled ? <p>润色服务未启用；确定性简报仍可复制或下载。</p> : <>
           <p>润色会把此快照范围内的简报请求发送到服务端配置的模型处理；该模型可能由外部服务提供。只会在你勾选同意并点击按钮后发送。已发送的数据和导出的副本无法撤回。</p>
@@ -314,15 +450,24 @@ export function BriefPage() {
           {draftIsStale && <p>表单已修改，请先重新生成快照，再请求润色。</p>}
           {polishBusy && <p role="status">正在等待候选文本…</p>}
           {polishError && <p role="alert" className="note-error">{polishError} 确定性简报仍可使用。</p>}
-          {polishResult && polishResult.snapshot_id === result.snapshot_id && <div className="brief-candidates" aria-label="AI 润色候选"><h4>独立候选（待审核）</h4>{polishResult.degraded && <p>候选服务部分降级：{polishResult.reason || '原因未提供'}</p>}{polishResult.candidates.map((candidate) => <article className="note-card" key={candidate.entry_id}><p>{candidate.text}</p><p className="page-subtitle">候选状态：proposed · 来源条目：{candidate.entry_id} · 证据 ID：{candidate.evidence_ids.join('、') || '无'}</p>{candidate.evidence_ids.length > 0 && <button type="button" className="link-button" onClick={() => setOpenEvidence((s) => ({ ...s, [`candidate:${candidate.entry_id}`]: !s[`candidate:${candidate.entry_id}`] }))}>{openEvidence[`candidate:${candidate.entry_id}`] ? '收起关联证据' : '查看关联证据'}</button>}{openEvidence[`candidate:${candidate.entry_id}`] && candidate.evidence_ids.map((id) => { const ev = evidenceById.get(id); return ev ? <blockquote key={id}>{ev.text}<div className="turn-actions"><button type="button" className="secondary-button" onClick={() => audio.play(ev.turn_id, { startMs: ev.global_start_ms ?? null, endMs: ev.global_end_ms ?? null })}>播放证据</button><span>{ev.source_state} · {ev.transcript_revision || '修订未知'}</span></div></blockquote> : <p key={id}>证据 {id} 不在当前返回中</p> })}</article>)}</div>}
+          {polishResult && polishResult.snapshot_id === result.snapshot_id && <div className="brief-candidates" aria-label="AI 润色候选"><h4>独立候选（待审核）</h4>
+            {polishResult.degraded && <p>候选服务部分降级</p>}
+            {polishResult.degraded && polishResult.reason && <details><summary>来源与技术详情</summary>{polishResult.reason}</details>}
+            {polishResult.candidates.map((candidate) => <article className="note-card" key={candidate.entry_id}><p>{candidate.text}</p>
+              <p className="page-subtitle">候选状态：{assertionStateLabel(candidate.assertion_state)}</p>
+              <details><summary>来源与技术详情</summary><p>{candidate.assertion_state} · 来源条目：{candidate.entry_id} · 证据 ID：{candidate.evidence_ids.join('、') || '无'}</p></details>
+              {candidate.evidence_ids.length > 0 && <button type="button" className="link-button" onClick={() => setOpenEvidence((s) => ({ ...s, [`candidate:${candidate.entry_id}`]: !s[`candidate:${candidate.entry_id}`] }))}>{openEvidence[`candidate:${candidate.entry_id}`] ? '收起关联证据' : '查看关联证据'}</button>}
+              {openEvidence[`candidate:${candidate.entry_id}`] && candidate.evidence_ids.map((id) => { const ev = evidenceById.get(id); return ev ? <blockquote key={id}>{ev.text}<div className="turn-actions"><button type="button" className="secondary-button" onClick={() => audio.play(ev.turn_id, { startMs: ev.global_start_ms ?? null, endMs: ev.global_end_ms ?? null })}>播放证据</button><span>{sourceStateLabel(ev.source_state)}</span></div></blockquote> : <p key={id}>证据不在当前返回中</p> })}
+            </article>)}
+          </div>}
         </>}
       </section>
     </section>}
-    {consolidationsEnabled && <section className="brief-consolidations" aria-label="跨会话归纳">
-      <h2>跨会话归纳</h2>
-      <p className="page-subtitle">把显式选择的跨会话范围注册为可维护的归纳。结果只是 proposed，不会写入已确认内容；来源变化后旧正文立即隐藏，需要重新生成并核对。</p>
+    {consolidationsEnabled && <details className="brief-consolidations" aria-label="跨会话归纳" ref={consolidationPanel}>
+      <summary><h2>跨会话归纳</h2></summary>
+      <p className="page-subtitle">把显式选择的跨会话范围注册为可维护的归纳。结果是待核对建议，不会写入已确认内容；来源变化后旧正文立即隐藏，需要重新生成并核对。</p>
       <div className="turn-actions">
-        <button type="button" className="secondary-button" disabled={consolidationBusy || busy} onClick={() => void createConsolidationRegistration()}>从当前简报范围创建注册</button>
+        <button type="button" className="secondary-button" disabled={!scopeReady || consolidationBusy || busy} onClick={() => void createConsolidationRegistration()}>从当前简报范围创建注册</button>
         <label className="toggle-label"><input type="checkbox" checked={createWithAuto} onChange={(e) => setCreateWithAuto(e.target.checked)} />同时启用自动维护</label>
         <label className="toggle-label"><input type="checkbox" checked={autoMaintainConsent} onChange={(e) => setAutoMaintainConsent(e.target.checked)} />我同意对固定范围自动调用模型维护归纳。</label>
       </div>
@@ -346,10 +491,10 @@ export function BriefPage() {
               <button type="button" className="secondary-button" disabled={!generateConsent || consolidationBusy} onClick={() => void generateConsolidation(consolidationDetail)}>生成归纳</button>
               <button type="button" className="secondary-button" disabled={consolidationBusy} onClick={() => void loadConsolidationDetail(consolidationDetail.id)}>刷新状态</button>
             </div>
-            <p className="page-subtitle">
-              状态 {consolidationStatusLabel(consolidationDetail.status, consolidationDetail.stale)} · 版本 {consolidationDetail.version} · 模型 {consolidationDetail.result?.model || consolidationDetail.model || '未生成'}
-              {consolidationDetail.result?.snapshot_id ? ` · 快照 ${consolidationDetail.result.snapshot_id}` : ''}
-            </p>
+            <p className="page-subtitle">状态 {consolidationStatusLabel(consolidationDetail.status, consolidationDetail.stale)} · 版本 {consolidationDetail.version} · 模型 {consolidationDetail.result?.model || consolidationDetail.model || '未生成'}</p>
+            <details><summary>来源与技术详情</summary><p>注册 {view.id}</p>
+              {consolidationDetail.result && <><p>快照 {consolidationDetail.result.snapshot_id}</p><GapDetails gaps={consolidationDetail.result.gaps} /></>}
+            </details>
             {consolidationDetail.stale
               ? <p role="alert" className="note-error">来源已变化，之前的归纳正文已隐藏；请重新生成后再核对。</p>
               : consolidationDetail.result && <div className="consolidation-result">
@@ -357,18 +502,19 @@ export function BriefPage() {
                 {consolidationDetail.result.dropped_invalid ? <p className="page-subtitle">已丢弃 {consolidationDetail.result.dropped_invalid} 条无效候选（引用缺失或未覆盖两个会话）。</p> : null}
                 {consolidationDetail.result.summaries.map((summary, index) => <article className="note-card" key={index}>
                   <p>{summary.text}</p>
-                  <p className="page-subtitle">断言状态：{summary.assertion_state} · 引用条目：{summary.evidence_entry_ids.join('、') || '无'}</p>
+                  <p className="page-subtitle">断言状态：{assertionStateLabel(summary.assertion_state)}</p>
+                  <details><summary>来源与技术详情</summary><p>{summary.assertion_state} · 引用条目：{summary.evidence_entry_ids.join('、') || '无'}</p></details>
                   <button type="button" className="link-button" onClick={() => void verifyConsolidationSources(consolidationDetail, summary.evidence_entry_ids)}>核对来源（按注册范围重建简报并展开证据）</button>
                 </article>)}
                 {!consolidationDetail.result.summaries.length && <p className="page-subtitle">本次没有可保留的摘要；请查看数据缺口。</p>}
                 <h4>覆盖</h4>
                 <p className="page-subtitle">已选择 {consolidationDetail.result.coverage.selected_turns} / {consolidationDetail.result.coverage.eligible_turns} 个轮次 · 笔记 {consolidationDetail.result.coverage.selected_notes} · 未纳入轮次 {consolidationDetail.result.coverage.omitted_turns} · 未纳入笔记 {consolidationDetail.result.coverage.omitted_notes}</p>
-                {consolidationDetail.result.gaps.length > 0 && <div><h4>数据缺口</h4><ul>{consolidationDetail.result.gaps.map((gap, index) => <li key={`${gap.kind}-${index}`}>{gap.kind}：{gap.detail}</li>)}</ul></div>}
+                <GapSummary gaps={consolidationDetail.result.gaps} />
               </div>}
             {consolidationDetail.status === 'failed' && <p role="alert" className="note-error">上次生成失败；来源未变化时可重新生成。</p>}
           </div>}
         </li>)}
       </ul>
-    </section>}
+    </details>}
   </section>
 }

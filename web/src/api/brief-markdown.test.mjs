@@ -20,6 +20,10 @@ test('compact and detailed exports are deterministic and preserve provenance cav
   assert.match(compact, /未知时间/)
   assert.match(compact, /无法撤回/)
   assert.match(compact, /修订：rev\\-2；来源附件：att\\-1/)
+  assert.ok(compact.includes('来源已被修订') && compact.includes('待核对建议'))
+  assert.ok(compact.includes('来源当前有效') && compact.includes('尚未核实'))
+  assert.ok(compact.includes('来源不可用'))
+  assert.ok(compact.includes('superseded') && compact.includes('proposed') && compact.includes('unverified') && compact.includes('unavailable'))
   const detailed = exportBriefMarkdown(result, 'detailed')
   assert.match(detailed, /att\\-1/)
   assert.match(detailed, /rev\\-2/)
@@ -48,4 +52,12 @@ test('hostile multiline transcript text stays inside its list item', () => {
   const exported = exportBriefMarkdown(hostile, 'compact')
   assert.doesNotMatch(exported, /\n- forged heading|\n    code block|\[link\]\(/)
   assert.match(exported, /\\- forged heading/)
+})
+
+test('unknown machine states remain escaped next to the unknown Chinese label', () => {
+  const hostile = { ...result, sections: { ...result.sections, background: [{ ...result.sections.background[0], source_state: '[evil](x)', assertion_state: '<script>' }] } }
+  const text = exportBriefMarkdown(hostile)
+  assert.ok(text.includes('状态未知'))
+  assert.ok(text.includes('\\[evil\\]\\(x\\)'))
+  assert.ok(text.includes('&lt;script&gt;'))
 })

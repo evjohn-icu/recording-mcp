@@ -1,0 +1,309 @@
+{
+  "encode_cases": [
+    {
+      "name": "bare",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "expected_payload": {
+        "kind": "recordingmcp.pair",
+        "v": 1,
+        "server": "https://ingest.example.com",
+        "code": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+      }
+    },
+    {
+      "name": "lowercase_default_port",
+      "server_url": "HTTPS://INGEST.EXAMPLE.COM:443/",
+      "pairing_input": "  abcdefghijklmnopqrstuvwxyz234567  ",
+      "expected_payload": {
+        "kind": "recordingmcp.pair",
+        "v": 1,
+        "server": "https://ingest.example.com",
+        "code": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+      }
+    },
+    {
+      "name": "custom_port",
+      "server_url": "https://ingest.example.com:8443/",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "expected_payload": {
+        "kind": "recordingmcp.pair",
+        "v": 1,
+        "server": "https://ingest.example.com:8443",
+        "code": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+      }
+    },
+    {
+      "name": "admin_json_metadata",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "{\"pairing_code\": \"abcdefghijklmnopqrstuvwxyz234567\", \"expires_at\": \"2026-01-01T12:00:00+08:00\"}",
+      "expected_payload": {
+        "kind": "recordingmcp.pair",
+        "v": 1,
+        "server": "https://ingest.example.com",
+        "code": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+      },
+      "expected_expires_at": "2026-01-01T12:00:00+08:00"
+    },
+    {
+      "name": "past_expiry_is_only_metadata",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "{\"pairing_code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\", \"expires_at\": \"2020-01-01T00:00:00Z\"}",
+      "expected_payload": {
+        "kind": "recordingmcp.pair",
+        "v": 1,
+        "server": "https://ingest.example.com",
+        "code": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+      },
+      "expected_expires_at": "2020-01-01T00:00:00Z"
+    },
+    {
+      "name": "http",
+      "server_url": "http://ingest.example.com",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "credentials",
+      "server_url": "https://user:pass@ingest.example.com",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "path",
+      "server_url": "https://ingest.example.com/v1",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "query",
+      "server_url": "https://ingest.example.com/?a=1",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "empty_query",
+      "server_url": "https://ingest.example.com/?",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "fragment",
+      "server_url": "https://ingest.example.com/#fragment",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "empty_fragment",
+      "server_url": "https://ingest.example.com/#",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "space",
+      "server_url": "https://ingest.example.com /",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "control",
+      "server_url": "https://ingest.example.com\n",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "zero_port",
+      "server_url": "https://ingest.example.com:0",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "large_port",
+      "server_url": "https://ingest.example.com:65536",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "empty_port",
+      "server_url": "https://ingest.example.com:",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "missing_host",
+      "server_url": "https://",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "long_origin",
+      "server_url": "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.com",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "invalid_base32",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "00000000000000000000000000000000",
+      "error": true
+    },
+    {
+      "name": "internal_space",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "ABCDEFGHIJ KLMNOPQRSTUVWXYZ234567",
+      "error": true
+    },
+    {
+      "name": "short",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ23456",
+      "error": true
+    },
+    {
+      "name": "invalid_json",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "{\"pairing_code\":",
+      "error": true
+    },
+    {
+      "name": "json_missing_code",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "{}",
+      "error": true
+    },
+    {
+      "name": "json_wrong_code_type",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "{\"pairing_code\":42}",
+      "error": true
+    },
+    {
+      "name": "json_array",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "[]",
+      "error": true
+    },
+    {
+      "name": "expiry_without_zone",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "{\"pairing_code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\", \"expires_at\": \"2026-01-01T00:00:00\"}",
+      "error": true
+    },
+    {
+      "name": "expiry_invalid_date",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "{\"pairing_code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\", \"expires_at\": \"2026-02-30T00:00:00Z\"}",
+      "error": true
+    },
+    {
+      "name": "expiry_null",
+      "server_url": "https://ingest.example.com",
+      "pairing_input": "{\"pairing_code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\", \"expires_at\": null}",
+      "error": true
+    }
+  ],
+  "decode_cases": [
+    {
+      "name": "canonical",
+      "payload": "{\"kind\":\"recordingmcp.pair\",\"v\":1,\"server\":\"https://ingest.example.com\",\"code\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "expected_server": "https://ingest.example.com",
+      "expected_code": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    },
+    {
+      "name": "normalize_server_and_code",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"HTTPS://INGEST.EXAMPLE.COM:443/\", \"code\": \"abcdefghijklmnopqrstuvwxyz234567\"}",
+      "expected_server": "https://ingest.example.com",
+      "expected_code": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    },
+    {
+      "name": "invalid_json",
+      "payload": "{",
+      "error": true
+    },
+    {
+      "name": "array",
+      "payload": "[]",
+      "error": true
+    },
+    {
+      "name": "missing_kind",
+      "payload": "{\"v\": 1, \"server\": \"https://ingest.example.com\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "unknown_field",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"https://ingest.example.com\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\", \"owner\": \"not-carried\"}",
+      "error": true
+    },
+    {
+      "name": "wrong_kind",
+      "payload": "{\"kind\": \"other\", \"v\": 1, \"server\": \"https://ingest.example.com\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "unknown_version",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 2, \"server\": \"https://ingest.example.com\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "string_version",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": \"1\", \"server\": \"https://ingest.example.com\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "float_version",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1.0, \"server\": \"https://ingest.example.com\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "wrong_code_type",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"https://ingest.example.com\", \"code\": 42}",
+      "error": true
+    },
+    {
+      "name": "invalid_code",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"https://ingest.example.com\", \"code\": \"00000000000000000000000000000000\"}",
+      "error": true
+    },
+    {
+      "name": "http",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"http://ingest.example.com\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "credentials",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"https://u:p@ingest.example.com\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "path",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"https://ingest.example.com/v1\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "zero_port",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"https://ingest.example.com:0\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "empty_query",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"https://ingest.example.com?\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "empty_port",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"https://ingest.example.com:\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "long_origin",
+      "payload": "{\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.com\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    },
+    {
+      "name": "payload_over_512_bytes",
+      "payload": "                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 {\"kind\": \"recordingmcp.pair\", \"v\": 1, \"server\": \"https://ingest.example.com\", \"code\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\"}",
+      "error": true
+    }
+  ]
+}

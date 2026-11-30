@@ -99,6 +99,7 @@ async def main():
         progress_text = await page.locator(".processing-progress").inner_text()
         assert "候选生成器状态未知" in progress_text, "missing heartbeat must report unknown generator state"
         assert "语音转写：未配置" in progress_text, progress_text
+        assert "处理失败，可重试" in progress_text, progress_text
         assert "配置 ASR 后重试" in progress_text, progress_text
         phase = page.locator('[data-testid="phase-ingest"]')
         assert await phase.get_attribute("data-state") == "failed", progress_text
@@ -120,6 +121,8 @@ async def main():
         assert len(observations["retry"]) == 2, observations
         assert observations["retry"][0]["request_id"] == observations["retry"][1]["request_id"], observations["retry"]
         assert observations["processing"] >= 3, observations
+        assert "处理完成" in await page.locator('.processing-progress').inner_text()
+        assert "未开启AI归纳" in await page.locator('.processing-progress').inner_text()
         count_at_terminal = observations["processing"]
         # Idle pending work polls every ten seconds; wait beyond that interval
         # so a mistakenly continuing terminal poll is observable here.

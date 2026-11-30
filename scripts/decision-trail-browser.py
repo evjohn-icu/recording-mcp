@@ -266,7 +266,7 @@ async def main() -> dict:
             await page.locator(".wl-thread-entries button").first.click(timeout=20000)
             await page.get_by_test_id("decision-panel").wait_for(timeout=15000)
 
-        await page.goto(BASE, wait_until="domcontentloaded")
+        await page.goto(BASE + '/worldline', wait_until="domcontentloaded")
         try:
             await test_decision_trail_ui(page, open_panel, observations, check)
             await test_unresolved_state_is_visible(page, open_panel, check)

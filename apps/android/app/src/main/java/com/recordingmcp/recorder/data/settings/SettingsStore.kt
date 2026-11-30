@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 
@@ -15,6 +17,14 @@ class SettingsStore(context: Context) {
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE)
+
+    // 一次性配对请求可跨越设置页的离开与重进，进行状态只保留在内存中。
+    private val pairing = MutableStateFlow(false)
+    val pairingInProgress = pairing.asStateFlow()
+
+    fun beginPairing(): Boolean = deviceId() == null && pairing.compareAndSet(false, true)
+
+    fun endPairing() { pairing.value = false }
 
     // ---- Flows（UI 用） ----
 
@@ -48,8 +58,9 @@ class SettingsStore(context: Context) {
         prefs.edit().putString(KEY_SERVER_URL, value.trim()).apply()
     }
 
-    fun setDeviceCredentials(deviceId: String, deviceToken: String) {
+    fun setPairedDevice(serverUrl: String, deviceId: String, deviceToken: String) {
         prefs.edit()
+            .putString(KEY_SERVER_URL, serverUrl.trim())
             .putString(KEY_DEVICE_ID, deviceId)
             .putString(KEY_DEVICE_TOKEN, deviceToken)
             .apply()

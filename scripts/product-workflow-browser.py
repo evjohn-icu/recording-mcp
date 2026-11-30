@@ -44,7 +44,8 @@ async def login(page, profile: str, password: str) -> None:
 
 async def test_product_workflow(page, base: str, wav: pathlib.Path, record) -> str:
     """Steps 2-8: onboarding, import, phases, transcript, search, evidence, audio."""
-    await page.goto(f"{base}/recordings", wait_until="domcontentloaded")
+    await page.wait_for_url(f"{base}/recordings", timeout=15000)
+    record("web-default-recordings", True)
     await page.get_by_test_id("empty-onboarding").wait_for(timeout=15000)
     record("web-empty-onboarding", await page.locator(".timeline-row").count() == 0
            and await page.get_by_test_id("import-panel").is_visible())
@@ -108,6 +109,10 @@ async def test_product_workflow(page, base: str, wav: pathlib.Path, record) -> s
         page.remove_listener('request', track_preview)
 
     await page.get_by_role('link', name='录音', exact=True).click()
+    await expect(page.get_by_test_id('import-panel')).to_be_visible()
+    await expect(page.get_by_test_id('import-file-name')).to_have_count(0)
+    await expect(page.get_by_test_id('import-submit')).to_be_disabled()
+    record('web-successful-import-clears-draft', True)
     search = page.get_by_label('搜索录音内容', exact=True)
     await search.fill('fixture')
     async with page.expect_response(lambda response: urlparse(response.url).path in ('/api/search', '/api/search/hybrid')
@@ -223,6 +228,8 @@ if __name__ == "__main__":
     report = asyncio.run(run())
     required = {
         "web-profile-login", "web-empty-onboarding", "web-select-file", "web-processing-phases",
+        "web-default-recordings",
+        "web-successful-import-clears-draft",
         "web-recordings-search-submit", "web-detail-brief-selection", "web-detail-brief-preview",
         "web-transcript-visible", "web-search-result", "web-evidence", "web-audio-playback",
         "web-refresh-detail", "web-refresh-list", "web-responsive-layout", "web-profile-isolation",

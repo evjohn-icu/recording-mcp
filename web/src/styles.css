@@ -716,6 +716,16 @@ code,
   gap: 0.5rem;
 }
 
+
+.turn-more { min-width: 0; max-width: 100%; margin-top: .5rem; }
+.turn-more > summary { color: var(--accent); cursor: pointer; padding: .35rem 0; width: fit-content; }
+.turn-more > .turn-actions { padding-top: .5rem; min-width: 0; }
+.turn-more .review-content, .turn-more .temporal-form { width: 100%; min-width: 0; max-width: 100%; }
+.turn-more textarea, .turn-more input { min-width: 0; max-width: 100%; }
+@media (max-width: 390px) {
+  .turn-more > .turn-actions { align-items: stretch; }
+  .turn-more .review-panel { flex-basis: 100%; }
+}
 .note-card {
   margin-bottom: 0.75rem;
   padding: 0.85rem 1rem;
@@ -1256,6 +1266,22 @@ code,
 .import-warning { margin: .5rem 0 0; color: var(--warning, #8a5a00); }
 .import-action { display: block; margin-top: .25rem; color: var(--muted, #666); }
 .empty-onboarding { border: 1px dashed var(--border, #ddd); border-radius: .5rem; padding: 1rem; margin: 1rem 0; color: var(--muted, #666); }
+
+.pairing-panel { display: grid; gap: .75rem; min-width: 0; margin: 1.5rem 0; }
+.pairing-panel label { display: grid; gap: .35rem; }
+.pairing-panel input, .pairing-panel textarea { width: 100%; min-width: 0; }
+.pairing-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.pairing-qr { min-width: 0; max-width: 100%; }
+.pairing-qr svg { max-width: 100%; height: auto; filter: none; }
+
+.setup-guide { display: grid; gap: 1rem; min-width: 0; }
+.setup-guide label { display: grid; gap: .35rem; }
+.setup-guide pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; padding: .75rem; background: var(--surface-muted); border-radius: var(--radius); }
+.setup-guide fieldset { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); }
+.setup-guide details, .settings-page > section { min-width: 0; }
+.setup-guide summary { cursor: pointer; }
+.search-form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 1rem 0; }
+.search-form input { flex: 1; min-width: 0; }
 
 .processing-header { display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center; }
 .processing-phases { display: flex; flex-wrap: wrap; gap: .5rem; list-style: none; margin: .5rem 0; padding: 0; }

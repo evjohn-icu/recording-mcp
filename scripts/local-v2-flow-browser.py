@@ -15,6 +15,11 @@ results = {'base_url': BASE, 'synthetic_fixture': True, 'cases': [], 'js_errors'
 def record(name, status, detail=''):
     results['cases'].append({'name': name, 'status': status, 'detail': detail})
 
+async def open_turn_more(row):
+  details = row.locator('details.turn-more')
+  if await details.get_attribute('open') is None:
+    await details.locator('summary').click()
+
 async def main():
   async with async_playwright() as p:
     browser_options = {'headless': True, 'args':['--no-sandbox','--autoplay-policy=no-user-gesture-required']}
@@ -30,7 +35,7 @@ async def main():
       await page.locator('.profile-toolbar').wait_for(timeout=20000)
       await page.goto(BASE + '/recordings', wait_until='networkidle')
       await page.locator('.profile-toolbar').wait_for(timeout=20000)
-      await page.get_by_role('heading', name='时间线').wait_for(timeout=20000)
+      await page.get_by_role('heading', name='录音', exact=True).wait_for(timeout=20000)
     observed = {'forget': [], 'suppression': []}
     async def capture_mutation(response):
       path = response.url.split('?', 1)[0]
@@ -53,7 +58,7 @@ async def main():
         await login_profile('alpha', ALPHA)
       else:
         await page.goto(BASE + '/recordings', wait_until='networkidle')
-      await page.get_by_role('heading', name='时间线').wait_for(timeout=20000)
+      await page.get_by_role('heading', name='录音', exact=True).wait_for(timeout=20000)
       await page.wait_for_timeout(1000)
       titles = await page.locator('.timeline-row h2').all_text_contents()
       print('timeline rows', len(titles), titles[:5])
@@ -99,6 +104,7 @@ async def main():
         await page.keyboard.press('Escape')
         # Full-segment correction: retain input after a failed request, then
         # exercise a real stale-revision conflict and review the index-based rebase.
+        await open_turn_more(page.locator('.turn-row').first)
         correction = page.get_by_role('button', name='纠正转写').first
         if await correction.count():
           await correction.click()
@@ -108,6 +114,10 @@ async def main():
           original = await fields.first.input_value()
           mine = original + ' [synthetic browser correction]'
           await fields.first.fill(mine)
+          more = page.locator('.turn-row').first.locator('details.turn-more')
+          await more.locator('summary').click()
+          await more.locator('summary').click()
+          record('turn-more-collapse-retains-draft', 'PASS' if await fields.first.input_value() == mine else 'FAIL')
           await page.route('**/correction', lambda route: route.abort())
           await page.get_by_role('button', name='提交修订').click()
           try:
@@ -144,6 +154,7 @@ async def main():
             record('transcript-version-conflict-draft-retention', 'FAIL', f'{e}; alerts={await page.locator("[role='alert']").all_text_contents()}')
         else: record('transcript-full-segment-correction', 'NOT_RUN', 'correction control unavailable')
         # Speaker proposal/review actions are all UI clicks; use a synthetic person identifier only.
+        await open_turn_more(page.locator('.turn-row').first)
         speaker = page.get_by_role('button', name='说话人审核').first
         if await speaker.count():
           await speaker.click(); await page.wait_for_timeout(500)
@@ -162,6 +173,7 @@ async def main():
           else: record('speaker-propose-confirm-revoke', 'FAIL', 'proposal button missing')
         else: record('speaker-propose-confirm-revoke', 'NOT_RUN', 'speaker review control unavailable')
         # Source report requires an explicit validity time; use a deterministic synthetic timestamp.
+        await open_turn_more(page.locator('.turn-row').first)
         fact = page.get_by_role('button', name='记录事实变化').first
         if await fact.count():
           await fact.click(); await page.get_by_label('报告内容').fill('Synthetic browser source report')
@@ -310,6 +322,7 @@ async def main():
       await page.locator('.turn-row').first.wait_for(timeout=10000)
       await page.evaluate("""() => { const old=Storage.prototype.setItem; window.__storageWrites=[]; Storage.prototype.setItem=function(k,v){if(this===sessionStorage)window.__storageWrites.push(k);return old.call(this,k,v)} }""")
       forget_turn_id = await page.locator('.turn-row').first.get_attribute('data-turn-id')
+      await open_turn_more(page.locator('.turn-row').first)
       await page.locator('.turn-row').first.get_by_role('button', name='永久遗忘这句话').click()
       await page.get_by_role('dialog').get_by_role('heading', name='确认永久遗忘').wait_for()
       await page.get_by_role('dialog').get_by_role('button', name='确认永久遗忘').click()
@@ -333,7 +346,7 @@ async def main():
       await page.locator('#auth-credential').fill(SECOND_PASSWORD); await page.get_by_role('button', name='进入').click()
       await page.locator('.profile-toolbar').filter(has_text=f'配置：{SECOND_PROFILE}').wait_for(timeout=20000)
       await page.get_by_role('link', name='录音').click()
-      await page.get_by_role('heading', name='时间线').wait_for(timeout=20000)
+      await page.get_by_role('heading', name='录音', exact=True).wait_for(timeout=20000)
       await page.get_by_role('button', name='永久遗忘整个资料库').click()
       dialog = page.get_by_role('dialog')
       await dialog.get_by_label(f'重新输入资料名：{SECOND_PROFILE}').fill(SECOND_PROFILE)

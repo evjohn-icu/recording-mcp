@@ -4,6 +4,10 @@
 
 决策判断仍处于 **shadow 模式**：Worker 对每个分析窗口调用 Decision 引擎并把问题和回答完整写入 `decision_runs` / `decision_answers`，但不依据判断结果修改注释，也不跳过任何基线提炼。C 切片在此基础上新增了一条独立于判断结果的自动链路：每个窗口在决策记录之后由生成器产出候选记忆，经证据校验后写入 `memory_candidates`，再由独立的 publish 任务合并进会话注释（标注为未经人工复核）。既有的 `apply_annotations` 显式提交路径不受影响。
 
+Web 录音页用 `GET /api/capabilities` 的 `import` 字段判断能否接收上传：`available` 只表示 Web 已配置转写器和解码器；不可用时返回 `reason` 与 `action`。这项只读检查不加载模型、不访问外部服务，也不要求 worker 在线。worker 转写报告仍在 `asr` / `worker` 字段中，允许上传不代表文件已通过格式、容量或解码验证。`/settings#transcription` 提供部署指引和重新检查；浏览器不保存密钥或执行部署命令。
+
+详情页处理摘要优先显示失败、完成和运行中的阶段，再显示部分转写、已完成转写及排队状态。关闭生成器单独提示“未开启AI归纳”，不表示转写链路失败；已有原话仍可浏览、搜索和回听。
+
 ## 处理链路
 
 ```text

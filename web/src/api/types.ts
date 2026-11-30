@@ -156,6 +156,7 @@ export interface ASRCapability {
 export interface Capabilities {
   version: string
   asr: ASRCapability
+  import: { available: boolean; reason?: string; action?: string }
   generator: { enabled: boolean }
   retrieval?: { default_version: string; v2_available: boolean; v3_available: boolean; daily_search?: boolean; default_fusion?: 'raw' | 'rrf' }
   worker: { alive: boolean; count: number }

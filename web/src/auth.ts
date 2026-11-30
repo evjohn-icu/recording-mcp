@@ -2,6 +2,7 @@ import { createElement as h, useCallback, useEffect, useState, type FormEvent, t
 import { ApiError, authInfo, createSession, getCsrfToken, getSession, login, loginProfile, logout, request, setCsrfToken } from './api/client'
 import type { AuthInfo } from './api/types'
 import { AudioBar } from './components/AudioBar'
+import { SetupGuide } from './components/SetupGuide'
 
 function tokenFromInput(value: string): string {
   const text = value.trim()
@@ -119,5 +120,9 @@ export function AuthGate({ children }: AuthGateProps) {
       h('label', { htmlFor: 'auth-credential' }, mode === 'token' ? '启动令牌或完整链接' : '密码'),
       h('input', { id: 'auth-credential', type: isPassword ? 'password' : 'text', value: credential, onChange: (event: { target: HTMLInputElement }) => setCredential(event.target.value), autoComplete: isPassword ? 'current-password' : 'off', spellCheck: false, placeholder: mode === 'token' ? '粘贴启动令牌或带 #token= 的完整链接' : '输入密码' }),
       h('button', { type: 'submit', disabled: submitting || (mode === 'profiles' && profiles.length === 0) }, submitting ? '验证中…' : '进入')),
-    message ? h('p', { className: 'auth-error', role: 'alert' }, message) : null))
+    message ? h('p', { className: 'auth-error', role: 'alert' }, message) : null,
+    // First-run guidance when a profiles deployment has no profile yet:
+    // fully static, requests no private capability API and does not bypass
+    // the login form above.
+    mode === 'profiles' && profiles.length === 0 ? h('details', { className: 'setup-first-profile' }, h('summary', null, '创建第一个资料库'), h(SetupGuide, { mode: 'create-profile' })) : null))
 }

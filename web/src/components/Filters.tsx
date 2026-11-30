@@ -29,10 +29,11 @@ function dateInputValue(value: string | undefined, end: boolean): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 }
 
-export function Filters({ value, topics, onChange }: {
+export function Filters({ value, topics, onChange, showStatus = true }: {
   value: FilterValues
   topics: Topic[]
   onChange: (next: FilterValues) => void
+  showStatus?: boolean
 }) {
   const start = dateInputValue(value.startedAfter, false)
   const end = dateInputValue(value.startedBefore, true)
@@ -55,14 +56,14 @@ export function Filters({ value, topics, onChange }: {
           {topics.map((topic) => <option value={topic.id} key={topic.id}>{topic.title}</option>)}
         </select>
       </label>
-      <label>
+      {showStatus && <label>
         状态
         <select value={value.status || ''} onChange={(event) => onChange({ ...value, status: (event.target.value || undefined) as AnalysisStatus | undefined })}>
           <option value="">全部状态</option>
           <option value="pending">待分析</option>
           <option value="partial">部分已分析</option>
         </select>
-      </label>
+      </label>}
       {(value.startedAfter || value.startedBefore) && <p className="filter-hint">时间未知的录音不参与日期筛选</p>}
       {(value.startedAfter || value.startedBefore || value.topicId || value.status) && (
         <button type="button" className="link-button" onClick={() => onChange({})}>清除筛选</button>

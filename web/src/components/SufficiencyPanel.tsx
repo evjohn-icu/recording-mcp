@@ -105,7 +105,7 @@ export function SufficiencyPanel({ pkg, retrievalVersion }: { pkg: HybridView; r
       )}
       {pkg.trace.admission && <AdmissionDiagnostics admission={pkg.trace.admission} />}
       {pkg.degraded && pkg.degrade_reason && (
-        <p className="sufficiency-degraded">降级原因：{pkg.degrade_reason}</p>
+        <details><summary>诊断详情</summary><p className="sufficiency-degraded">降级原因：{pkg.degrade_reason}</p></details>
       )}
     </section>
   )

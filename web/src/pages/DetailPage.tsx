@@ -18,6 +18,7 @@ import { StateView } from '../components/StateView'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAudio } from '../components/AudioBar'
 import { CLOSE_EVENT } from '../keyboard'
+import { processingMessage } from '../setup'
 import { CorrectionPanel, SpeakerReviewPanel } from '../components/CorrectionPanels'
 import { getTranscriptSource, observeFact } from '../api/client'
 import { ForgetAction } from '../components/ForgetAction'
@@ -115,12 +116,23 @@ function TurnRow({ turn, recordingId, onOpenEvidence, onChanged, onCorrectionSuc
           <button type="button" className="secondary-button" disabled title={reason}>{reason}</button>
         )}
         <button type="button" className="link-button" onClick={() => onOpenEvidence(turn.id)}>查看证据</button>
+      </div>
+      <details className="turn-more" onKeyDown={(event) => {
+        if (event.key !== 'Escape' || event.defaultPrevented || (event.target instanceof Element && event.target.closest('[role="dialog"]'))) return
+        event.preventDefault()
+        event.stopPropagation()
+        event.currentTarget.open = false
+        event.currentTarget.querySelector('summary')?.focus()
+      }}>
+        <summary>更多操作</summary>
+        <div className="turn-actions">
         {!turn.ambient && <button type="button" className="secondary-button" onClick={() => setFactEntry((value) => !value)}>记录事实变化</button>}
         <CorrectionPanel turnId={turn.id} onChanged={onChanged} onSuccess={onCorrectionSuccess} />
         <ForgetAction profile={sessionStorage.getItem('recording-profile') || ''} request={{ scope: 'turn', turn_id: turn.id }} label="永久遗忘这句话" onDone={onChanged} />
         {turn.speaker_scoped_id && <SpeakerReviewPanel recordingId={recordingId} turnId={turn.id} speakerId={turn.speaker_scoped_id} onChanged={onChanged} />}
       </div>
       {factEntry && <FactCapture turnId={turn.id} onDone={() => { setFactEntry(false); onChanged() }} />}
+      </details>
     </article>
   )
 }
@@ -704,14 +716,16 @@ export function DetailPage() {
               </details>
               {processing && <section className="processing-progress" aria-live="polite">
                 <header className="processing-header">
-                  <strong>后台处理</strong>
+                  <strong data-testid="processing-summary">{processingMessage(processing)}</strong>
                   <span data-testid="asr-capability">
                     {processing.asr_provider && processing.asr_provider !== 'off'
-                      ? `语音转写：${processing.asr_provider}${processing.asr_available ? '（可用）' : '（worker 未就绪）'}`
+                      ? processing.asr_available ? '后台报告转写可用' : '后台尚未报告可用转写'
                       : '语音转写：未配置'}
                     {' · '}
                     {processing.worker_alive ? '工作进程在线' : '未检测到工作进程'}
                   </span>
+                  <details className="diagnostics"><summary>诊断详情</summary>
+                  <p>转写配置：{processing.asr_provider || 'off'}；后台报告：{String(processing.asr_available)}</p>
                   {(() => {
                     const worker = (processing.workers ?? []).filter((w) => w.alive).sort((a, b) => (b.last_seen_at || '').localeCompare(a.last_seen_at || ''))[0]
                     if (!worker || (!worker.gpu_name && !worker.asr_error)) return null
@@ -721,7 +735,8 @@ export function DetailPage() {
                     if (worker.asr_error) parts.push(worker.asr_error)
                     return <span data-testid="asr-gpu-status">{parts.filter(Boolean).join(' · ')}</span>
                   })()}
-                  <span>{processing.generator_enabled ? '候选生成器已启用' : processing.worker_alive ? '候选生成器已关闭' : '候选生成器状态未知'}</span>
+                  </details>
+                  <span>{processing.generator_enabled ? '已开启AI归纳' : processing.worker_alive ? '未开启AI归纳' : '候选生成器状态未知'}</span>
                 </header>
                   {(() => {
                     const coverage = processing.status ?? data.processing

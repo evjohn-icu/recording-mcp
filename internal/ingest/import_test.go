@@ -151,6 +151,54 @@ func (e *testEnv) asrJobID(conversationID string) string {
 	return id
 }
 
+func TestImportReadinessMatchesImportPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Service)
+		code   string
+	}{
+		{"off", func(s *Service) { s.provider = "off" }, "asr_unavailable"},
+		{"no_transcriber", func(s *Service) { s.trans = nil }, "asr_unavailable"},
+		{"no_decoder", func(s *Service) { s.decoder = nil }, "decoder_unavailable"},
+		{"fixture", func(s *Service) {}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, nil)
+			tc.mutate(env.svc)
+			ready := env.svc.ImportReadiness()
+			_, imported := env.importFile("synthetic.wav", []byte("audio"))
+			for _, err := range []error{ready, imported} {
+				if tc.code == "" {
+					if err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				var detail *Error
+				if !errors.As(err, &detail) || detail.Code != tc.code || detail.Action == "" {
+					t.Fatalf("want %s, got %v", tc.code, err)
+				}
+			}
+			if tc.code != "" && env.count(`SELECT COUNT(*) FROM processing_jobs`) != 0 {
+				t.Fatal("preflight queued work")
+			}
+		})
+	}
+	// Import keeps ASR -> extension -> decoder precedence.
+	env := newTestEnv(t, nil)
+	env.svc.decoder = nil
+	_, err := env.importFile("synthetic.txt", []byte("audio"))
+	var detail *Error
+	if !errors.As(err, &detail) || detail.Code != "unsupported_format" {
+		t.Fatalf("extension precedence: %v", err)
+	}
+	env.svc.trans = nil
+	_, err = env.importFile("synthetic.txt", []byte("audio"))
+	if !errors.As(err, &detail) || detail.Code != "asr_unavailable" {
+		t.Fatalf("ASR precedence: %v", err)
+	}
+}
+
 func TestImportNormal(t *testing.T) {
 	env := newTestEnv(t, nil)
 	res, err := env.importFile("team sync.wav", []byte("wav-bytes"))

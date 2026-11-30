@@ -94,6 +94,27 @@ func TestProfilesAllowsLargeImportUpload(t *testing.T) {
 	if len(cookies) == 0 {
 		t.Fatal("login issued no cookies")
 	}
+	readinessRequest, err := http.NewRequest(http.MethodGet, server.URL+"/api/capabilities", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cookie := range cookies {
+		readinessRequest.AddCookie(cookie)
+	}
+	readinessResponse, err := http.DefaultClient.Do(readinessRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var capabilities struct {
+		Import *struct {
+			Available bool `json:"available"`
+		} `json:"import"`
+	}
+	decodeErr := json.NewDecoder(readinessResponse.Body).Decode(&capabilities)
+	readinessResponse.Body.Close()
+	if readinessResponse.StatusCode != 200 || decodeErr != nil || capabilities.Import == nil || !capabilities.Import.Available {
+		t.Fatalf("profile import readiness: %+v (%v)", capabilities, decodeErr)
+	}
 
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)

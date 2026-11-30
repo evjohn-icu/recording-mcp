@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { getCapabilities, getTopics, search, searchHybrid } from '../api/client'
 import {
@@ -95,11 +95,16 @@ function Diagnostics({ hybrid }: { hybrid: HybridView }) {
 
 export function SearchPage() {
   const [params] = useSearchParams()
-  return <SearchPageContent key={params.toString()} />
+  const signature = JSON.stringify(['hybrid', 'retrieval_version', 'fusion'].map((key) => params.getAll(key)))
+  const explicit = ['hybrid', 'retrieval_version', 'fusion'].some((key) => params.has(key))
+  const [advancedOpen, setAdvancedOpen] = useState(explicit)
+  useEffect(() => { if (explicit) setAdvancedOpen(true) }, [signature])
+  return <SearchPageContent key={params.toString()} advancedOpen={advancedOpen} onAdvancedToggle={setAdvancedOpen} />
 }
 
-function SearchPageContent() {
+function SearchPageContent({ advancedOpen, onAdvancedToggle }: { advancedOpen: boolean; onAdvancedToggle: (open: boolean) => void }) {
   const [params, setParams] = useSearchParams()
+  const inputRef = useRef<HTMLInputElement>(null)
   const q = params.get('q') || ''
   const scope = (params.get('scope') as Scope | null) || 'both'
   const capabilities = useApi((signal) => getCapabilities(signal), [])
@@ -116,6 +121,8 @@ function SearchPageContent() {
   const mode = hybridEnabled ? 'hybrid' : 'lexical'
   const v3Available = retrieval?.v3_available === true
   const retrievalVersion = resolveDefaultRetrievalVersion(params.get('retrieval_version'), backendDefaultVersion)
+  const explicitHybrid = hybridParam === '1' && ['v1', 'v2', 'v3'].includes(params.get('retrieval_version') || '')
+  const hybridReady = capabilitiesResolved || explicitHybrid
   const fusion: FusionMode = resolveEffectiveFusion({
     urlFusion: params.get('fusion'),
     retrievalVersion,
@@ -175,7 +182,7 @@ function SearchPageContent() {
 
   const hybrid = useApi(
     (signal) =>
-      capabilitiesResolved && hybridEnabled && q.trim()
+      hybridReady && hybridEnabled && q.trim()
         ? searchHybrid(
             {
               q,
@@ -190,7 +197,7 @@ function SearchPageContent() {
             signal,
           )
         : Promise.resolve<HybridView | undefined>(undefined),
-    [q, mode, retrievalVersion, fusion, filterKey, hybridEnabled, capabilitiesResolved],
+    [q, mode, retrievalVersion, fusion, filterKey, hybridEnabled, hybridReady],
   )
 
   const topics = useApi((signal) => getTopics(undefined, signal), [])
@@ -256,6 +263,7 @@ function SearchPageContent() {
             type="search"
             data-search-input="true"
             value={input}
+            ref={inputRef}
             onChange={(event) => setInput(event.target.value)}
             placeholder="输入关键词，按 / 聚焦"
           />
@@ -268,6 +276,11 @@ function SearchPageContent() {
             <option value="derived">仅AI归纳</option></>}
           </select>
         </label>
+      </div>
+      <Filters value={filters} topics={topicList} onChange={updateFilters} showStatus={false} />
+      <details className="search-advanced diagnostics" open={advancedOpen} onToggle={(event) => onAdvancedToggle(event.currentTarget.open)}>
+        <summary>高级检索设置</summary>
+        <div className="search-controls">
         <label className="toggle-label">
           <input
             type="checkbox"
@@ -286,9 +299,10 @@ function SearchPageContent() {
             </select>
           </label>
         )}
-      </div>
-      <Filters value={filters} topics={topicList} onChange={updateFilters} />
-      {hybridEnabled && hybrid.data && <Diagnostics hybrid={hybrid.data} />}
+        </div>
+        {hybridEnabled && hybrid.data && <Diagnostics hybrid={hybrid.data} />}
+      </details>
+      {hybridEnabled && hybrid.data?.degraded && <p role="status">搜索服务部分不可用，结果可能不完整</p>}
       {hybridEnabled && hybrid.data && <SufficiencyPanel pkg={hybrid.data} retrievalVersion={retrievalVersion} />}
       {!searched ? (
         <div className="state-view empty-state">输入关键词开始搜索</div>
@@ -310,6 +324,10 @@ function SearchPageContent() {
           )}
         </StateView>
       )}
+      {searched && !loading && !error && hits.length === 0 && <div className="search-empty-actions">
+        <button type="button" onClick={() => inputRef.current?.focus()}>修改关键词</button>
+        <button type="button" onClick={() => updateFilters({})}>清除筛选</button>
+      </div>}
     </section>
   )
 }

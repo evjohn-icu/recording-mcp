@@ -15,14 +15,18 @@ import (
 // maxUploadBody leaves room for multipart framing around the 2 GiB file.
 const maxUploadBody = ingest.MaxUploadBytes + (10 << 20)
 
+func importDisabledDetail() errorDetail {
+	return errorDetail{
+		Code: "import_disabled", Message: "this server has no audio importer configured",
+		Details: map[string]any{"action": "restart context-web with --asr-provider and an audio directory"},
+	}
+}
+
 // handleImport accepts one multipart file, streams it to the importer and
 // returns 202 for a new job or 200 for a re-upload of identical bytes.
 func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	if s.importer == nil {
-		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: errorDetail{
-			Code: "import_disabled", Message: "this server has no audio importer configured",
-			Details: map[string]any{"action": "restart context-web with --asr-provider and an audio directory"},
-		}})
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: importDisabledDetail()})
 		return
 	}
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))

@@ -68,6 +68,11 @@ docker compose up -d --build
 # 打开 http://127.0.0.1:8788，选择 profile 并登录
 ```
 
+- 登录默认进入 `/recordings`，可直接搜索录音内容；主题世界线位于 `/worldline`。`/settings#transcription` 提供既有部署的配置步骤与能力重检，网页仅展示或复制命令。导入许可来自 `capabilities.import` 的配置前置检查；worker 离线仍可排队，文件格式、容量和解码由上传接口验证。
+- 搜索保留关键词、内容范围、日期和主题筛选；混合检索、检索版本及诊断位于“高级检索设置”。显式 URL 参数保持原请求含义，展开状态不会因关键词去抖更新而丢失；降级提示和证据充分性在外部可见。
+- 逐句转写常显播放和查看证据；纠错、事实报告、说话人审核与永久遗忘位于“更多操作”。折叠不会卸载未提交表单；Escape 先由弹窗处理，其余情况下收起操作并返回摘要焦点。
+- 详情页可“生成本次简报”，世界线可按真实来源主题“生成主题简报”。链接只预选范围，仍须主动生成；缺失、无权访问或未选来源时禁止生成。来源有效状态与断言确认状态分开展示，中文标签用于页面和 Markdown，原始标识保留在技术详情与导出中。
+- `/settings#pairing` 将采集服务 HTTPS 地址和管理员在终端签发的一次性码转换为二维码；页面不调用管理 API、不保存配对码。Android 扫码只预填，核对目标地址后点击“配对”才交换设备凭据。
 - `ASR_PROVIDER=off` 时服务可用但不能上传：`/api/capabilities` 返回 `asr_not_configured`，上传返回 409 并给出下一步。配置 `ASR_PROVIDER=doubao` + `VOLC_API_KEY`（或使用明确的 `fixture` 演示模式）后，Web 与 worker 必须使用同一个值。离线场景可用 `ASR_PROVIDER=ark|qwen` 在宿主机以 float16 运行本地模型（[docs/productization/local-asr.md](docs/productization/local-asr.md)）。
 - 上传上限 2 GiB；服务端先按扩展名过滤，再用 `ffprobe` 真实探测；失败返回 `invalid_audio`。
 - 阶段进度：音频接收 → 语音转写 → 信息提炼 → 发布 → 索引；失败阶段带 `error_code`/`error_action` 与重试。

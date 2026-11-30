@@ -97,6 +97,25 @@ func (s *Service) decoderOrErr() (Decoder, error) {
 	return s.decoder, nil
 }
 
+func (s *Service) asrReady() error {
+	if s.provider == "" || s.provider == "off" || s.trans == nil {
+		return &Error{
+			Code: "asr_unavailable", Message: "音频导入未启用：未配置 ASR", Status: 409,
+			Action: "设置 ASR_PROVIDER=doubao 并提供 VOLC_API_KEY，或设置 ASR_PROVIDER=ark|qwen|whisper 使用本地模型，或使用明确的 fixture 演示模式",
+		}
+	}
+	return nil
+}
+
+// ImportReadiness checks configuration only; it never probes models or networks.
+func (s *Service) ImportReadiness() error {
+	if err := s.asrReady(); err != nil {
+		return err
+	}
+	_, err := s.decoderOrErr()
+	return err
+}
+
 type ingestPayload struct {
 	ConversationID         string `json:"conversation_id"`
 	RecordingID            string `json:"recording_id"`
@@ -123,11 +142,8 @@ type asrPayload struct {
 // Import streams one upload into the private audio directory, probes it and
 // queues exactly one ingest job. Unsupported or unreadable files write no row.
 func (s *Service) Import(ctx context.Context, r io.Reader, filename string, size int64) (ImportResult, error) {
-	if s.provider == "" || s.provider == "off" || s.trans == nil {
-		return ImportResult{}, &Error{
-			Code: "asr_unavailable", Message: "音频导入未启用：未配置 ASR", Status: 409,
-			Action: "设置 ASR_PROVIDER=doubao 并提供 VOLC_API_KEY，或设置 ASR_PROVIDER=ark|qwen 使用本地 float16 模型，或使用明确的 fixture 演示模式",
-		}
+	if err := s.asrReady(); err != nil {
+		return ImportResult{}, err
 	}
 	name := filepath.Base(strings.TrimSpace(filename))
 	ext := strings.ToLower(filepath.Ext(name))
