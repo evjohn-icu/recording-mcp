@@ -244,6 +244,11 @@ async def main():
             result['checks'].append({'name': 'mention-axis-and-thread-lanes-align', 'status': 'PASS'})
             assert await page.get_by_role('button', name='Atlas 项目').count() >= 1
             atlas_row = page.locator('.wl-thread-row').filter(has_text='Atlas 项目').first
+            thread_brief = atlas_row.get_by_role('link', name='生成主题简报', exact=True)
+            thread_url = urlparse(await thread_brief.get_attribute('href'))
+            assert thread_url.path == '/brief'
+            assert parse_qs(thread_url.query) == {'scope': ['topic'], 'topic_id': THREADS[0]['source_topic_ids']}
+            result['checks'].append({'name': 'concrete-thread-brief-uses-source-topics', 'status': 'PASS'})
             await atlas_row.get_by_text('2 处关系待核对').wait_for()
             assert await atlas_row.get_by_text('关系冲突').count() == 0
             result['checks'].append({'name': 'semantic-review-count-is-not-presented-as-fact-conflict', 'status': 'PASS'})
@@ -362,6 +367,11 @@ async def main():
             await new_lane.wait_for()
             assert await page.get_by_text('后续来源主题').count() == 1
             assert '追加分页中的第四条主张' in (await new_lane.locator('.wl-claim-bar').get_attribute('title') or '')
+            validity_brief = page.locator('.wl-topic-head').filter(has_text='工作与项目').get_by_role('link', name='生成主题简报', exact=True)
+            validity_url = urlparse(await validity_brief.get_attribute('href'))
+            assert validity_url.path == '/brief'
+            assert parse_qs(validity_url.query) == {'scope': ['topic'], 'topic_id': ['topic:atlas', 'topic:more']}
+            result['checks'].append({'name': 'validity-brief-includes-all-loaded-source-topics', 'status': 'PASS'})
             result['checks'].append({'name': 'topic-detail-pagination-adds-new-source-lane', 'status': 'PASS'})
             assert topic_detail_requests and topic_detail_requests[-1].get('q') == 'Atlas' and topic_detail_requests[-1].get('status') == 'all'
             result['checks'].append({'name': 'validity-detail-pagination-preserves-search-and-status', 'status': 'PASS'})

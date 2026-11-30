@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { useParams, useSearchParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { briefScopeLink } from '../api/brief-scope'
 import { ApiError, editNote, getAnnotationHistory, getConversation, getItem, getTurns, getProcessing, retryProcessing } from '../api/client'
 import type {
   AnnotationSnapshot,
@@ -676,6 +677,7 @@ export function DetailPage() {
           <>
             <header className="detail-header">
               <h1>{data.title || '未命名会话'}</h1>
+              <Link to={briefScopeLink('conversation', [conversationId])}>生成本次简报</Link>
               <ForgetAction profile={sessionStorage.getItem('recording-profile') || ''} request={{ scope: 'conversation', conversation_id: conversationId }} label="永久遗忘整个会话" onDone={reload} />
               <p className="detail-meta">
                 <time dateTime={data.recording_started_at || undefined}>{formatDate(data.recording_started_at)}</time>

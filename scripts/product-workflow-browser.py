@@ -13,8 +13,9 @@ import os
 import pathlib
 import tempfile
 import wave
+from urllib.parse import parse_qs, unquote, urlparse
 
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 
 BASE = os.environ.get("BASE_URL", "http://127.0.0.1:8788").rstrip("/")
 ALPHA = os.environ.get("ALPHA_PASSWORD", "")
@@ -79,9 +80,45 @@ async def test_product_workflow(page, base: str, wav: pathlib.Path, record) -> s
     await page.locator(".turn-row").first.wait_for(timeout=20000)
     transcript = await page.locator(".turn-row").first.inner_text()
     record("web-transcript-visible", "fixture transcript" in transcript, transcript[:160])
-    await page.goto(f"{base}/search?q=fixture", wait_until="domcontentloaded")
-    await page.locator(".search-result-row").first.wait_for(timeout=20000)
-    record("web-search-result", True)
+    conversation_id = unquote(urlparse(conversation_url).path.rsplit('/', 1)[1])
+    preview_requests = []
+
+    def track_preview(request):
+        if urlparse(request.url).path == '/api/briefs/preview':
+            preview_requests.append(request)
+
+    page.on('request', track_preview)
+    try:
+        await page.get_by_role('link', name='生成本次简报', exact=True).click()
+        await page.wait_for_url('**/brief?**')
+        await expect(page.get_by_role('checkbox', name=CONVERSATION_TITLE, exact=True)).to_be_checked()
+        generate = page.get_by_role('button', name='生成简报预览', exact=True)
+        await expect(generate).to_be_enabled()
+        scope_query = parse_qs(urlparse(page.url).query)
+        record('web-detail-brief-selection', scope_query == {'scope': ['conversation'], 'conversation_id': [conversation_id]}
+               and not preview_requests, f'entry={scope_query}, automatic requests={len(preview_requests)}')
+        async with page.expect_response(lambda response: urlparse(response.url).path == '/api/briefs/preview') as preview:
+            await generate.click()
+        response = await preview.value
+        scope = response.request.post_data_json['scope']
+        record('web-detail-brief-preview', response.ok and scope['kind'] == 'conversation'
+               and scope['conversation_ids'] == [conversation_id] and not scope.get('topic_ids')
+               and not scope.get('person_ids') and len(preview_requests) == 1, str(scope))
+    finally:
+        page.remove_listener('request', track_preview)
+
+    await page.get_by_role('link', name='录音', exact=True).click()
+    search = page.get_by_label('搜索录音内容', exact=True)
+    await search.fill('fixture')
+    async with page.expect_response(lambda response: urlparse(response.url).path in ('/api/search', '/api/search/hybrid')
+                                    and parse_qs(urlparse(response.url).query).get('q') == ['fixture']) as searched:
+        await search.press('Enter')
+    response = await searched.value
+    await page.wait_for_url(f'{base}/search?q=fixture')
+    record('web-recordings-search-submit', response.ok, f'search status={response.status}')
+    await page.locator('.search-result-row').first.wait_for(timeout=20000)
+    result_text = await page.locator('.search-result-row').first.inner_text()
+    record('web-search-result', 'fixture transcript' in result_text, result_text[:160])
     await page.locator(".search-result-row").first.click()
     await page.get_by_role("dialog", name="证据窗口").wait_for(timeout=20000)
     evidence_text = await page.get_by_role("dialog", name="证据窗口").inner_text()
@@ -186,6 +223,7 @@ if __name__ == "__main__":
     report = asyncio.run(run())
     required = {
         "web-profile-login", "web-empty-onboarding", "web-select-file", "web-processing-phases",
+        "web-recordings-search-submit", "web-detail-brief-selection", "web-detail-brief-preview",
         "web-transcript-visible", "web-search-result", "web-evidence", "web-audio-playback",
         "web-refresh-detail", "web-refresh-list", "web-responsive-layout", "web-profile-isolation",
         "web-no-page-errors",

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { briefScopeLink } from '../api/brief-scope'
 import { ApiError, getItem } from '../api/client'
 import {
   getWorldline,
@@ -372,7 +373,10 @@ export function WorldlinePage() {
             return <section className="wl-topic" key={topic.id}>
               <header className="wl-topic-head">
                 <button className="wl-topic-toggle" aria-expanded={isOpen} onClick={() => toggleTopic(topic.id)}><span className="wl-chevron">{isOpen ? '⌄' : '›'}</span><span className="wl-topic-name">{topic.title}</span><span className="wl-topic-count">{topicClaims.length} 条</span></button>
-                <div className="wl-topic-actions"><span className="wl-topic-count">{topic.source_topic_count ?? topicClaims.length} 个来源主题</span></div>
+                <div className="wl-topic-actions">
+                  <span className="wl-topic-count">{topic.source_topic_count ?? topicClaims.length} 个来源主题</span>
+                  {!!topic.source_topic_ids?.length && <Link to={briefScopeLink('topic', topic.source_topic_ids)}>生成主题简报</Link>}
+                </div>
               </header>
               {isOpen && topic.lanes.map((lane) => <LaneView key={lane.id} topic={topic} lane={lane} start={viewStart} end={viewEnd} onSelect={setSelected} onFeedback={openFeedback} />)}
               {isOpen && topicClaims.some((claim) => dateValue(claim.mentioned_at) !== undefined) && <MentionTrack claims={topicClaims} start={viewStart} end={viewEnd} onSelect={setSelected} />}
@@ -580,7 +584,16 @@ function WorldlineThreadsView({ query, refreshKey, zoom, setZoom, windowCenter, 
               const unknownValidity = [...entries, ...unknownEntries].filter((entry) => !dateValue(entry.claim.valid_from) && !dateValue(entry.claim.valid_until))
               const isExpanded = expanded[thread.id] ?? false
               return <article className={`wl-thread-row ${isExpanded ? 'is-expanded' : ''}`} key={thread.id}>
-                <div className="wl-thread-label"><label><input type="checkbox" aria-label={`选择主题 ${thread.title} 用于分组`} checked={groupSelection.includes(thread.id)} onChange={(event) => setGroupSelection((current) => event.target.checked ? [...current,thread.id] : current.filter(id=>id!==thread.id))}/></label><button type="button" className="wl-thread-toggle" aria-expanded={isExpanded} onClick={() => setExpanded((current) => ({ ...current, [thread.id]: !isExpanded }))}><span className="wl-chevron">{isExpanded ? '⌄' : '›'}</span><span>{thread.title}</span></button>{thread.manual_group&&<button type="button" className="secondary-button" onClick={() => void revokeGroup(thread)}>撤销分组</button>}<button type="button" className="secondary-button" onClick={() => void renameThread(thread)}>重命名</button>{(thread.semantic_review_count || 0) > 0 && <small className="wl-thread-review-count">{thread.semantic_review_count} 处关系待核对</small>}<small>{thread.conversation_count} 段会话 · {thread.entry_count} 条提及</small><small>{unknownValidity.length ? `适用时间未知 ${unknownValidity.length} 条` : '适用时间见主张详情'}</small></div>
+                <div className="wl-thread-label">
+                  <label><input type="checkbox" aria-label={`选择主题 ${thread.title} 用于分组`} checked={groupSelection.includes(thread.id)} onChange={(event) => setGroupSelection((current) => event.target.checked ? [...current,thread.id] : current.filter(id=>id!==thread.id))}/></label>
+                  <button type="button" className="wl-thread-toggle" aria-expanded={isExpanded} onClick={() => setExpanded((current) => ({ ...current, [thread.id]: !isExpanded }))}><span className="wl-chevron">{isExpanded ? '⌄' : '›'}</span><span>{thread.title}</span></button>
+                  {!!thread.source_topic_ids?.length && <Link to={briefScopeLink('topic', thread.source_topic_ids)}>生成主题简报</Link>}
+                  {thread.manual_group&&<button type="button" className="secondary-button" onClick={() => void revokeGroup(thread)}>撤销分组</button>}
+                  <button type="button" className="secondary-button" onClick={() => void renameThread(thread)}>重命名</button>
+                  {(thread.semantic_review_count || 0) > 0 && <small className="wl-thread-review-count">{thread.semantic_review_count} 处关系待核对</small>}
+                  <small>{thread.conversation_count} 段会话 · {thread.entry_count} 条提及</small>
+                  <small>{unknownValidity.length ? `适用时间未知 ${unknownValidity.length} 条` : '适用时间见主张详情'}</small>
+                </div>
                 <div className="wl-thread-track">{Array.from({ length: 5 }, (_, index) => <i key={index} className="wl-grid-line" style={{ left: `${index * 25}%` }} />)}{entries.map((entry, index) => { const left = position(entry.mentioned_at); return left === null ? null : <button key={entry.id} type="button" className={`wl-thread-marker relation-${entry.relation}`} style={{ left: `${left}%`, top: `${12 + (index % 3) * 11}px` }} title={`${dayLabel(Date.parse(entry.mentioned_at!), true)} · ${entry.summary} · 当时这样说过，不代表事实生效`} aria-label={`${thread.title}，${dayLabel(Date.parse(entry.mentioned_at!), true)}提及：${entry.summary}；不代表事实生效`} onClick={() => selectEntry(thread, entry)} /> })}</div>
                 {isExpanded && <div className="wl-thread-expanded">
                   {detailErrors[thread.id] && <p className="wl-inline-error" role="alert">{detailErrors[thread.id]} <button className="link-button" onClick={() => void loadMore(thread)}>重试</button></p>}
