@@ -136,7 +136,7 @@ async def main():
       candidate_evidence = candidate.get_by_role('button', name='查看关联证据')
       await candidate_evidence.click()
       evidence_expanded = await candidate.locator('blockquote').count() > 0
-      candidate_ok = '候选状态：proposed' in await candidate.inner_text()
+      candidate_ok = '待核对建议' in await candidate.locator('.note-card').first.inner_text()
       record('brief-polish-consented-proposed-candidate', candidate_ok and evidence_expanded and model_call_count() == 1, f"expanded={evidence_expanded}; {await candidate.inner_text()}")
       # The fake endpoint intentionally fails from its second request onward.
       # The optional failure must leave the deterministic result intact.

@@ -41,6 +41,15 @@ RESULT_PATH = ARTIFACTS / 'consolidation-synthetic-browser.json'
 BROWSER_PATH = os.environ.get('BROWSER_PATH')
 
 
+async def open_consolidations(page):
+    summary = page.locator('summary').filter(has_text='跨会话归纳')
+    await summary.wait_for(timeout=20000)
+    panel = summary.locator('..')
+    if await panel.get_attribute('open') is None:
+        await summary.click()
+    return panel
+
+
 def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -156,8 +165,7 @@ async def main() -> int:
             try:
                 await login(page_a, base, password)
                 await page_a.goto(base + '/brief', wait_until='networkidle')
-                panel = page_a.locator('section.brief-consolidations')
-                await panel.get_by_role('heading', name='跨会话归纳').wait_for(timeout=20000)
+                panel = await open_consolidations(page_a)
                 record('consolidation-panel-visible', True)
 
                 # The registration pins exactly the first two conversations of
@@ -197,7 +205,7 @@ async def main() -> int:
                 result_text = await page_a.locator('.consolidation-result').inner_text()
                 model_text = await page_a.locator('.consolidation-detail > .page-subtitle').first.inner_text()
                 record('generation-ready-proposed',
-                       '断言状态：proposed' in result_text and '合成归纳：' in result_text
+                       '待核对建议' in result_text and '合成归纳：' in result_text
                        and 'synthetic-consolidate' in model_text and '覆盖' in result_text,
                        model_text + '\n' + result_text[:200])
                 await page_a.screenshot(path=str(ARTIFACTS / 'consolidation-ready.png'), full_page=True)
@@ -237,6 +245,7 @@ async def main() -> int:
                 await textarea.wait_for(state='detached', timeout=20000)
 
                 await page_a.goto(base + '/brief', wait_until='networkidle')
+                await open_consolidations(page_a)
                 item = page_a.locator('.consolidation-item').first
                 await item.get_by_role('button').first.click()
                 stale_alert = page_a.get_by_role('alert').filter(has_text='来源已变化，之前的归纳正文已隐藏')
@@ -253,6 +262,7 @@ async def main() -> int:
                 await item.get_by_text('自动维护中').wait_for(timeout=10000)
                 record('auto-maintenance-consent-resets', not await page_a.get_by_role('checkbox', name='我同意对固定范围自动调用模型维护归纳。').is_checked())
                 await page_a.reload(wait_until='networkidle')
+                await open_consolidations(page_a)
                 item = page_a.locator('.consolidation-item').first
                 await item.get_by_text('自动维护中').wait_for(timeout=20000)
                 persisted = await item.get_by_role('checkbox', name='自动维护', exact=True).is_checked()
@@ -270,6 +280,7 @@ async def main() -> int:
                 page_b.on('pageerror', lambda err: page_errors.append(f'B: {err}'))
                 await login(page_b, base, password)
                 await page_b.goto(base + '/brief', wait_until='networkidle')
+                await open_consolidations(page_b)
                 item_b = page_b.locator('.consolidation-item').first
                 await item_b.get_by_role('button').first.click()
                 await item_b.get_by_text('自动维护中').wait_for(timeout=20000)
@@ -291,10 +302,11 @@ async def main() -> int:
                     await route.fulfill(status=500, json={'error': {'code': 'internal_error', 'message': 'synthetic list failure'}})
                 await page_a.route('**/api/consolidations?limit=50', failed_list)
                 await page_a.reload(wait_until='networkidle')
-                await page_a.locator('section.brief-consolidations').get_by_role('alert').wait_for()
+                await panel.get_by_role('alert').wait_for()
                 record('list-failure-is-not-empty-state', await page_a.get_by_text('还没有注册；在上方确认简报范围后即可创建。').count() == 0)
                 await page_a.unroute('**/api/consolidations?limit=50', failed_list)
                 await page_a.reload(wait_until='networkidle')
+                await open_consolidations(page_a)
                 choices = page_a.locator('form.temporal-form fieldset').first.locator('input[type="checkbox"]')
                 await choices.nth(0).check()
                 await choices.nth(2).check()

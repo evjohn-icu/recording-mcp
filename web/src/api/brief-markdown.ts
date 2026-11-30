@@ -1,4 +1,5 @@
 import type { BriefResult } from './brief'
+import { assertionStateLabel, sourceStateLabel } from './brief-state.ts'
 
 export type BriefMarkdownFormat = 'compact' | 'detailed'
 
@@ -18,7 +19,7 @@ export function markdownText(value: unknown): string {
 }
 
 function stateLine(source: string, assertion: string): string {
-  return `来源状态：${markdownText(source)}；断言状态：${markdownText(assertion)}`
+  return `来源状态：${sourceStateLabel(source)}（${markdownText(source)}）；断言状态：${assertionStateLabel(assertion)}（${markdownText(assertion)}）`
 }
 
 export function exportBriefMarkdown(result: BriefResult, format: BriefMarkdownFormat = 'compact'): string {
@@ -43,7 +44,7 @@ export function exportBriefMarkdown(result: BriefResult, format: BriefMarkdownFo
   if (!result.evidence.length) rows.push('_没有返回证据。_')
   for (const ev of result.evidence) {
     rows.push(`- ${markdownText(ev.id)}：${markdownText(ev.text)}${ev.text_truncated ? '（摘录已截断）' : ''}`)
-    rows.push(`  - 来源状态：${markdownText(ev.source_state)}；轮次：${markdownText(ev.turn_id)}；会话：${markdownText(ev.conversation_id)}；录音：${markdownText(ev.recording_id)}`)
+    rows.push(`  - 来源状态：${sourceStateLabel(ev.source_state)}（${markdownText(ev.source_state)}）；轮次：${markdownText(ev.turn_id)}；会话：${markdownText(ev.conversation_id)}；录音：${markdownText(ev.recording_id)}`)
     rows.push(`  - 录音时间：${ev.started_at ? markdownText(ev.started_at) : '未知时间'}${ev.global_start_ms != null ? `；位置：${ev.global_start_ms} ms${ev.global_end_ms != null ? `–${ev.global_end_ms} ms` : ''}` : ''}`)
     // Source revision is part of evidence identity, so retain it in compact exports too.
     rows.push(`  - 修订：${markdownText(ev.transcript_revision)}；来源附件：${markdownText(ev.source_attachment_id)}`)
