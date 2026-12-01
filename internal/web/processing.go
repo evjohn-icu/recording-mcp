@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
 )
 
@@ -43,7 +44,7 @@ func (s *Server) handleProcessingRetry(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, errorBody{Error: errorDetail{Code: "not_found", Message: "processing job not found"}})
 			return
 		}
-		if errors.Is(err, process.ErrRetryConflict) || errors.Is(err, process.ErrStaleSource) {
+		if errors.Is(err, process.ErrRetryConflict) || errors.Is(err, memory.ErrStaleSource) {
 			writeJSON(w, http.StatusConflict, errorBody{Error: errorDetail{Code: "processing_conflict", Message: err.Error()}})
 			return
 		}

@@ -1,7 +1,6 @@
 package web
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -249,7 +248,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	for _, hit := range page.Hits {
 		ids = append(ids, hit.ConversationID)
 	}
-	titles, err := s.conversationTitles(r.Context(), ids)
+	titles, err := s.svc.ConversationTitles(r.Context(), ids)
 	if err != nil {
 		s.writeError(w, r, err, nil)
 		return
@@ -365,7 +364,7 @@ func (s *Server) handleHybrid(w http.ResponseWriter, r *http.Request) {
 	for _, item := range pkg.Items {
 		ids = append(ids, item.ConversationID)
 	}
-	titles, err := s.conversationTitles(r.Context(), ids)
+	titles, err := s.svc.ConversationTitles(r.Context(), ids)
 	if err != nil {
 		s.writeError(w, r, err, nil)
 		return
@@ -383,51 +382,6 @@ func (s *Server) handleTopics(w http.ResponseWriter, r *http.Request) {
 		topics.Topics = []memory.Topic{}
 	}
 	writeJSON(w, http.StatusOK, topics)
-}
-
-// conversationTitles resolves display titles for the given conversations in
-// one query. A conversation that no longer exists keeps an empty title so the
-// UI can say so instead of inventing one.
-func (s *Server) conversationTitles(ctx context.Context, ids []string) (map[string]string, error) {
-	out := map[string]string{}
-	unique := make([]string, 0, len(ids))
-	seen := map[string]bool{}
-	for _, id := range ids {
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		unique = append(unique, id)
-		out[id] = ""
-	}
-	if len(unique) == 0 {
-		return out, nil
-	}
-	args := make([]any, 0, len(unique))
-	for _, id := range unique {
-		args = append(args, id)
-	}
-	rows, err := s.svc.Store.DB().QueryContext(ctx, `SELECT id,title FROM conversations WHERE id IN (`+placeholders(len(unique))+`)`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, title string
-		if err := rows.Scan(&id, &title); err != nil {
-			return nil, err
-		}
-		out[id] = title
-	}
-	return out, rows.Err()
-}
-
-func placeholders(n int) string {
-	parts := make([]string, n)
-	for i := range parts {
-		parts[i] = "?"
-	}
-	return strings.Join(parts, ",")
 }
 
 // queryInt parses an optional integer query parameter and clamps it into

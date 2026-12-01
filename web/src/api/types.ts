@@ -1,3 +1,8 @@
+import type { Capabilities, WorkerHeartbeat } from './generated-runtime'
+
+export type { Capabilities, WorkerHeartbeat }
+export type ASRCapability = Capabilities['asr']
+
 export interface TemporalEvent {
   id: string
   type: string
@@ -111,13 +116,6 @@ export interface ProcessingJob {
   id: string; stage: string; input_snapshot_id: string; status: string
   attempt_count: number; max_attempts: number; worker_id: string
 }
-export interface WorkerHeartbeat {
-  worker_id: string; pid: number; stages: string[]; generator_enabled: boolean
-  asr_provider?: string; asr_available: boolean
-  gpu_name?: string; vram_total_mb: number; vram_free_mb: number
-  asr_device?: string; asr_dtype?: string; asr_error?: string
-  last_seen_at: string; alive: boolean
-}
 export type PhaseState = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
 export type PhaseName = 'ingest' | 'asr' | 'extract' | 'publish' | 'index'
 export interface ProcessingPhase {
@@ -138,29 +136,6 @@ export interface ProcessingSnapshot {
   asr_provider: string
   asr_available: boolean
   worker_alive: boolean
-}
-
-export interface ASRCapability {
-  provider: string
-  configured: boolean
-  worker_available: boolean
-  available: boolean
-  reason?: string
-  gpu_name?: string
-  vram_total_mb: number
-  vram_free_mb: number
-  device?: string
-  dtype?: string
-  error?: string
-}
-export interface Capabilities {
-  version: string
-  asr: ASRCapability
-  import: { available: boolean; reason?: string; action?: string }
-  generator: { enabled: boolean }
-  retrieval?: { default_version: string; v2_available: boolean; v3_available: boolean; daily_search?: boolean; default_fusion?: 'raw' | 'rrf' }
-  worker: { alive: boolean; count: number }
-  limits: { upload_bytes: number }
 }
 
 export interface ImportResult {

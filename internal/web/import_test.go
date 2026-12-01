@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/ingest"
 )
 
@@ -42,7 +42,7 @@ func attachImporter(t *testing.T, env *testEnv, cfg ingest.Config) *ingest.Servi
 		cfg.Decoder = &fakeAudioDecoder{}
 	}
 	if cfg.Transcription == nil && cfg.ASRProvider != "off" {
-		cfg.Transcription = cloudsync.FixtureTranscriber{}
+		cfg.Transcription = asrprovider.FixtureTranscriber{}
 	}
 	if cfg.ASRProvider == "" {
 		cfg.ASRProvider = "fixture"

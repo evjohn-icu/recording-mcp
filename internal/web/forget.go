@@ -112,7 +112,7 @@ func (s *Server) registerForgetRoutes(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, map[string]any{"operations": pending})
 	})
 	mux.HandleFunc("GET /api/forget/{id}", func(w http.ResponseWriter, r *http.Request) {
-		status, err := s.svc.Store.ForgetStatus(r.Context(), r.PathValue("id"))
+		status, err := s.svc.ForgetStatus(r.Context(), r.PathValue("id"))
 		if err != nil {
 			s.writeError(w, r, err, nil)
 			return

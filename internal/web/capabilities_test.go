@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/app"
-	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/ingest"
 	"recordingmcp/internal/process"
 )
@@ -27,7 +27,7 @@ func TestCapabilitiesRequiresSessionAndReportsWorkerState(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("capabilities: %d %s", status, data)
 	}
-	var caps app.Capabilities
+	var caps CapabilitiesResponse
 	if err := json.Unmarshal(data, &caps); err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,8 @@ func TestCapabilitiesRequiresSessionAndReportsWorkerState(t *testing.T) {
 	// With a matching live worker the capability flips to available.
 	env.server.svc.ASRProvider = "fixture"
 	if err := process.WriteHeartbeat(context.Background(), env.store.DB(), process.Heartbeat{
-		WorkerID: "w-asr", PID: 1, Stages: []string{"asr"}, ASRProvider: "fixture", ASRAvailable: true, EmbedProvider: "hash",
+		WorkerID: "w-asr", PID: 1, Stages: []string{"asr", "consolidate"}, ASRProvider: "fixture", ASRAvailable: true, EmbedProvider: "hash",
+		ConsolidateEnabled: true, ConsolidateAvailable: true,
 	}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -49,12 +50,30 @@ func TestCapabilitiesRequiresSessionAndReportsWorkerState(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("capabilities: %d %s", status, data)
 	}
-	caps = app.Capabilities{}
+	caps = CapabilitiesResponse{}
 	if err := json.Unmarshal(data, &caps); err != nil {
 		t.Fatal(err)
 	}
 	if !caps.ASR.Available || !caps.Worker.Alive || caps.Worker.Count != 1 || caps.ASR.Reason != "" {
 		t.Fatalf("available ASR: %+v worker=%+v", caps.ASR, caps.Worker)
+	}
+	if !caps.Consolidations.Available || caps.Import.Reason != "import_disabled" {
+		t.Fatalf("startup contract: %s", data)
+	}
+	status, data = env.do(t, http.MethodGet, "/api/conversations/"+env.convID+"/processing", "", nil)
+	var snapshot struct {
+		Workers []struct {
+			ConsolidateEnabled   bool   `json:"consolidate_enabled"`
+			ConsolidateAvailable bool   `json:"consolidate_available"`
+			EmbedProvider        string `json:"embed_provider"`
+		} `json:"workers"`
+	}
+	if err := json.Unmarshal(data, &snapshot); status != http.StatusOK || err != nil || len(snapshot.Workers) != 1 {
+		t.Fatalf("processing heartbeat: %d %s (%v)", status, data, err)
+	}
+	worker := snapshot.Workers[0]
+	if !worker.ConsolidateEnabled || !worker.ConsolidateAvailable || worker.EmbedProvider != "hash" {
+		t.Fatalf("worker contract: %s", data)
 	}
 }
 
@@ -73,7 +92,7 @@ func TestCapabilitiesImportReadiness(t *testing.T) {
 			env := newTestEnv(t, "")
 			env.server.svc.ASRProvider = tc.provider
 			if tc.importer {
-				cfg := ingest.Config{Store: env.store, DB: env.store.DB(), AudioDir: env.audioDir, ASRProvider: tc.provider, Transcription: cloudsync.FixtureTranscriber{}}
+				cfg := ingest.Config{Store: env.store, DB: env.store.DB(), AudioDir: env.audioDir, ASRProvider: tc.provider, Transcription: asrprovider.FixtureTranscriber{}}
 				if tc.decoder {
 					cfg.Decoder = &fakeAudioDecoder{}
 				}

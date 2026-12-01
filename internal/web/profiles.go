@@ -199,7 +199,7 @@ func (p *Profiles) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	child, err := p.child(body.Profile)
 	if err == nil {
-		_, retired, e := child.svc.Store.ProfileRetirement(r.Context())
+		_, retired, e := child.svc.ProfileRetirement(r.Context())
 		if e != nil || retired {
 			writeJSON(w, http.StatusGone, errorBody{Error: errorDetail{Code: "profile_retired", Message: "this local profile has been permanently retired"}})
 			return

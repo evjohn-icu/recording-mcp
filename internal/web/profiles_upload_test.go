@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"recordingmcp/internal/app"
-	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/ingest"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/plane"
@@ -49,7 +49,7 @@ func TestProfilesAllowsLargeImportUpload(t *testing.T) {
 		svc.ASRProvider = "fixture"
 		importer, err := ingest.New(ingest.Config{
 			Store: store, DB: store.DB(), AudioDir: paths.Audio,
-			Decoder: &fakeAudioDecoder{}, Transcription: cloudsync.FixtureTranscriber{},
+			Decoder: &fakeAudioDecoder{}, Transcription: asrprovider.FixtureTranscriber{},
 			ASRProvider: "fixture", TranscriptRevision: ingest.DefaultTranscriptRevision,
 		})
 		if err != nil {

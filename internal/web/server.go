@@ -12,6 +12,7 @@ import (
 	"recordingmcp/internal/app"
 	"recordingmcp/internal/decision"
 	"recordingmcp/internal/ingest"
+	"recordingmcp/internal/semantic"
 )
 
 // contentSecurityPolicy is the exact policy the frontend is built for: one
@@ -161,7 +162,7 @@ func New(cfg Config) (*Server, error) {
 		worldline := cfg.Worldline
 		if worldline == nil {
 			worldline = &app.WorldlineService{Time: cfg.TimeService, DecisionEngine: cfg.WorldlineDecision}
-			if cfg.Service != nil && cfg.Service.Semantic != nil && !strings.HasPrefix(cfg.Service.Semantic.Describe(), "hash-ngram-v1/") {
+			if semantic.SupportsModelRecall(cfg.Service.Semantic) {
 				worldline.Semantic = cfg.Service.Semantic
 			}
 		}
@@ -207,7 +208,7 @@ func (s *Server) wrap(next http.Handler) http.Handler {
 			return
 		}
 		if s.profileName != "" && strings.HasPrefix(r.URL.Path, "/api/") {
-			_, retired, err := s.svc.Store.ProfileRetirement(r.Context())
+			_, retired, err := s.svc.ProfileRetirement(r.Context())
 			if err != nil || retired {
 				writeJSON(w, http.StatusGone, errorBody{Error: errorDetail{Code: "profile_retired", Message: "this local profile has been permanently retired"}})
 				return
@@ -267,7 +268,8 @@ type importCapability struct {
 	Action    string `json:"action,omitempty"`
 }
 
-type capabilitiesResponse struct {
+// CapabilitiesResponse is the startup contract served by GET /api/capabilities.
+type CapabilitiesResponse struct {
 	app.Capabilities
 	Import importCapability `json:"import"`
 }
@@ -278,7 +280,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, errorBody{Error: errorDetail{Code: app.CodeInternal, Message: err.Error()}})
 		return
 	}
-	response := capabilitiesResponse{Capabilities: caps}
+	response := CapabilitiesResponse{Capabilities: caps}
 	if s.importer == nil {
 		detail := importDisabledDetail()
 		response.Import.Reason = detail.Code
@@ -319,7 +321,7 @@ func (s *Server) handleCatchAll(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	if err := s.svc.Store.DB().PingContext(ctx); err != nil {
+	if err := s.svc.Health(ctx); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "degraded", "database": "unavailable"})
 		return
 	}
