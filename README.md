@@ -13,18 +13,23 @@ flowchart TD
     X --> S[context-sync<br/>cmd/context-sync]
     S --> C[来源附件与转写修订<br/>internal/memory ingestion]
     B --> C
+    C --> G
     C --> D[extract：候选记忆<br/>internal/pipeline ExtractHandler]
     D --> E[publish：发布为笔记与话题<br/>internal/pipeline PublishHandler]
-    E --> F[curate：关联建议<br/>cmd/context-associate]
+    E --> G
+    E --> F[curate：可选关联建议<br/>worker / context-associate]
     F --> G[hybrid retrieval<br/>internal/contextbuild + internal/semantic]
     C --> H[ambient 分类<br/>internal/turnclass]
     G --> I[context projection<br/>internal/projection]
     I --> J[MCP / Agent<br/>cmd/context-memory]
     G --> J
+    G --> K[本地 Web<br/>cmd/context-web]
 ```
 
 - 索引与评估旁路：`bin/context-embed` 构建 `memory_embeddings`（迁移 v12），`bin/context-eval` 离线评估检索与投影。
 - Worker 通过任务队列租约处理转写、提炼、发布、关联和索引，可配置独立的音频分析阶段。 [处理链路](docs/processing.md)
+
+原话摄入后即可检索；候选提炼、笔记发布和关联建议提供额外结果，生成器默认关闭。Web 与 MCP 共用业务服务，分别提供浏览器界面和 Agent 工具接口。
 
 内部依赖按职责划分：`asrprovider` 提供同步无关的转写接口与适配器；`jobproto` 定义持久任务的阶段、payload 与处理器版本；`workerstatus` 拥有 worker 心跳及能力上报；`memorylink` 拥有关联校验、存储与复核，检索和投影无需依赖处理流水线。Web 与 MCP 通过 `app.Service` 调用业务操作。SQLite 仍是本地共享存储，修订失效与遗忘继续在同一事务内协调各数据所有者。
 
@@ -56,10 +61,11 @@ make demo
 # 真实摄入（转写并入库；需 VOLC_API_KEY）
 bin/asr-ingest --db data/context-memory.db --audio recording.wav \
   --conversation-id conv-1 --recording-id rec-1
-# 真实提炼（Decision 可选：默认不配 --decision-url 时 extract 照常提炼，只少决策评估）
+# 真实提炼（以 Agent Plan 订阅端点为例，需 VOLC_API_KEY；其他服务使用其完整 chat URL）
+# Decision 可选，未配置时仍可提炼候选
 bin/context-worker --db data/context-memory.db \
-  --generator openai --generator-url https://ark.cn-beijing.volces.com/api/v3/chat/completions \
-  --generator-key-env GENERATOR_API_KEY
+  --generator openai --generator-url https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions \
+  --generator-model glm-5.3-flash --generator-key-env VOLC_API_KEY
 # 不配 generator（默认 off）也可用：只记录覆盖、不产候选，原话仍可检索；
 # 发布/摄入后 embed stage 自动增量索引，无需手动跑 context-embed
 # 启动 MCP 服务器
@@ -69,7 +75,7 @@ bin/context-memory --db data/context-memory.db
 ### Local-first Beta（Docker，推荐）
 
 ```sh
-cp .env.example .env          # 设置 MEMORY_PROFILE_PASSWORD（必填）
+cp .env.example .env          # 设置 MEMORY_PROFILE_PASSWORD（至少 12 个字符）
 docker compose up -d --build
 # 打开 http://127.0.0.1:8788，选择 profile 并登录
 ```
@@ -83,7 +89,10 @@ docker compose up -d --build
 - 上传上限 2 GiB；服务端先按扩展名过滤，再用 `ffprobe` 真实探测；失败返回 `invalid_audio`。
 - 阶段进度：音频接收 → 语音转写 → 信息提炼 → 发布 → 索引；失败阶段带 `error_code`/`error_action` 与重试。
 - Profile 整体备份和恢复使用 `context-backup`，操作前停止所有写入者，恢复时用可信 profile 根目录校验遗忘屏障。 [部署、备份、升级与排障](docs/productization/deployment.md)
+- Compose 可通过 `GENERATOR_*` 配置候选生成，通过 `EMBED_PROVIDER/ENDPOINT/MODEL/DIMS/API_KEY` 同时配置 Web 查询与 Worker 索引；OpenAI 兼容端点须使用容器可达的完整 URL。`DAILY_SEARCH`、`SEMANTIC_*`、`CONSOLIDATE_*` 和 `AUDIO_ANALYSIS_CONFIG` 属于原生部署配置，默认 Compose 不读取。
+- Web 改密后，同步更新各启动入口的 `MEMORY_PROFILE_PASSWORD`；修改 `.env` 后运行 `docker compose up -d --force-recreate`，使容器加载新配置。详细步骤见[改密、配置变更与容器重建](docs/productization/deployment.md#改密配置变更与容器重建)。
 - 发布清单与验证记录：[docs/productization/beta-release-checklist.md](docs/productization/beta-release-checklist.md)。
+- 本轮模块解耦、健壮性修复与实际验证结果见[实现与交付验证记录](docs/implementation-validation.md#2026-12-01-提交前独立复审)；真实外部模型、GPU 推理与 Android 真机未在该轮验证。
 
 ### 本地 Web 浏览器（安全合成演示）
 
@@ -136,15 +145,15 @@ bin/context-profile create --profiles-root ./data/profiles --name home
 scripts/local-start.sh home
 ```
 
-`scripts/local-start.sh PROFILE [port] [profiles-root]` 默认只监听 `127.0.0.1:8788`；profile 数据默认位于 `data/profiles/`，也可通过 `RECORDING_PROFILES_ROOT` 或第三个参数指定根目录。生成器默认关闭，因此不会生成新的 AI 摘要或候选；需要时通过 `GENERATOR_PROVIDER`、`GENERATOR_ENDPOINT`、`GENERATOR_MODEL` 和 `GENERATOR_KEY_ENV` 显式配置，密钥值留在对应环境变量中。可选的 Worldline 决策端点使用 `WORLDLINE_DECISION_URL` 和 `WORLDLINE_DECISION_MODEL`。脚本不会自动提供或启用外部模型服务；事件数据库始终使用 profile 自己管理的路径。
+`scripts/local-start.sh PROFILE [port] [profiles-root]` 默认只监听 `127.0.0.1:8788`；profile 数据默认位于 `data/profiles/`，也可通过 `RECORDING_PROFILES_ROOT` 或第三个参数指定根目录。脚本只读取 shell 已导出的环境变量，不自动加载 `.env`。生成器默认关闭，因此不会生成新的 AI 摘要或候选；需要时通过 `GENERATOR_PROVIDER`、`GENERATOR_ENDPOINT`、`GENERATOR_MODEL` 和 `GENERATOR_KEY_ENV` 显式配置，密钥值留在对应环境变量中。可选的 Worldline 决策端点使用 `WORLDLINE_DECISION_URL` 和 `WORLDLINE_DECISION_MODEL`。脚本不会自动提供或启用外部模型服务；事件数据库始终使用 profile 自己管理的路径。
 
-录音详情页可标记重点并添加备注；导航“上下文简报”可按人物、主题、会话或显式项目来源生成确定性简报。来源修订会使重点需要重新关联，关注标签不代表事实确认。操作、应用契约及当前 v26 升级见 [记忆重点与上下文简报](docs/memory-highlights-context-brief.md)。
+录音详情页可标记重点并添加备注；导航“上下文简报”可按人物、主题、会话或显式项目来源生成确定性简报。来源修订会使重点需要重新关联，关注标签不代表事实确认。操作、应用契约及升级说明见[记忆重点与上下文简报](docs/memory-highlights-context-brief.md)。
 
 跨会话归纳（实验）在同一简报页使用：把显式范围注册为归纳来源后可“生成归纳”入队，或在当次勾选同意后开启自动维护。每条摘要均为 `proposed` 并只引用注册范围内的封闭条目，必须覆盖至少两个不同会话。影响该范围的来源变化会隐藏旧正文；只有自动维护已开启且 worker 可用时才自动重算，否则需手动生成。遗忘按精确来源清除正文与任务。worker 的归纳配置独立于候选抽取：`CONSOLIDATE_PROVIDER/ENDPOINT/MODEL/KEY_ENV/TIMEOUT`（对应 `--consolidate-generator off|synthetic|openai` 等 flags，默认 off）。MCP 提供 `list_consolidations` 只读工具。规则、API 与同意门控见 [记忆重点与上下文简报](docs/memory-highlights-context-brief.md#跨会话归纳)，真实试用与浏览器验证见 [验证记录](docs/memory-highlights-context-brief-validation.md)。
 
 日常部署可用 `DAILY_SEARCH=1` 显式启用 Web 的 v2＋RRF 默认搜索，需配置真实 embedding 并先为同一 Profile 建立索引。页面会读取服务端默认值，保留显式 URL 选择；主题筛选自动使用 raw 融合。归纳可通过 `CONSOLIDATE_PI_PROVIDER`、`CONSOLIDATE_MODEL` 复用 Pi 已保存的模型，密钥由 worker 在启动时读取。部署步骤见 [日常检索与归纳](docs/local-v2.md#日常检索与归纳)。
 
-当前 SQLite schema 为 v27，新增说话人分段到转写轮次的派生映射。升级须停写并备份完整 Profile；v26 起的清理 capability 会阻止更旧二进制执行遗忘、抑制和退休。命令与回滚限制见 [部署与升级](docs/productization/deployment.md#升级)。当前工作站的用户级 Web/worker 与 embedding 服务操作见 [本机运行说明](docs/local-v2.md#日常检索与归纳)；仓库启动器不会自动安装这些 unit。
+当前 SQLite schema 为 v28：v27 新增说话人分段到转写轮次的派生映射，v28 补齐运行时元数据的退休写入围栏，并增加 embedding provider/model/dims 索引。升级须停写并备份完整 Profile；v26 起的清理 capability 会阻止更旧二进制执行遗忘、抑制和退休。命令与回滚限制见[部署与升级](docs/productization/deployment.md#升级)。当前工作站的用户级 Web/worker 与 embedding 服务操作见[本机运行说明](docs/local-v2.md#日常检索与归纳)；仓库启动器不会自动安装这些 unit。
 
 普通 Web 搜索页默认走 legacy/v1 字面检索（lexical）；上文的 hash/raw 是开启混合检索后采用的 provider 与融合默认。显式 `DAILY_SEARCH=1` 才让页面默认 hybrid/v2/RRF。语义分支使用 SQLite exact 扫描或可选 ANN 是另一项后端配置，不能用它表示页面搜索模式。
 
@@ -211,6 +220,8 @@ CF_SYNC_TOKEN=<token> bin/context-sync --db data/context-memory.db \
 
 Android 端构建与真机说明见 [docs/android.md](docs/android.md)；云端部署/备份见 [docs/cloud-deploy.md](docs/cloud-deploy.md)；端到端场景与故障注入见 [docs/end-to-end.md](docs/end-to-end.md)，一键回归：`make e2e-cloud`（本地 wrangler 全场景）。
 
+Android Room schema v2 将历史录音绑定到原配对目标。重新配对后，旧目标或归属未知的录音暂停上传及云端操作，文件保留且可导出；未配对时创建的录音也不会自动归入后续配对。迁移条件见[配对与凭据](docs/android.md#配对与凭据)。
+
 ## 转写工具链（ASR 配套）
 
 围绕 `asr-ingest` 的三个离线辅助工具（Python 3 标准库 + ffmpeg/ffprobe；key 走环境变量或
@@ -257,6 +268,8 @@ Android 端构建与真机说明见 [docs/android.md](docs/android.md)；云端�
 | 事件原型（8） | `search_events`、`get_timeline`、`get_commitments`、`get_conversation_events`、`get_person_context`、`get_current_state`、`ingest_events`、`record_feedback` | 由同一 MCP 服务注册。Profile 模式使用独立的 `plane/events.db` |
 
 记忆家族共 23 个工具（18 只读 + 5 写入）；事件原型工具由同一二进制提供。`get_decision_trail` 只读，返回 `schema_version: "decision-trail-v1"`：确认只来自人工 review，`confidence` 不代表真实性，`valid_from` 未知时不推断，来源失效或已遗忘的内容不返回。`list_consolidations` 只读：省略 `registration_id` 返回无正文注册列表，指定 ID 返回现场复核后的单条 View，来源变化时不返回旧正文。精确字段以 [docs/contract.md](docs/contract.md) 与 [docs/context-layer-runtime.md](docs/context-layer-runtime.md) 为准。
+
+legacy 模式下，Web 与 MCP 对同一个 `--db` 统一使用 `<db>.events.db`。升级前停止旧进程并完整备份记忆库与旧事件 sidecar；首次启动按既有遗忘和抑制屏障过滤后原子合并，冲突时回滚，不写完成标记。不要混用仍写旧事件表的二进制。Profile 模式继续使用自身的 `plane/events.db`，事件读写与投影限定在该 Profile。详见[旧库迁入与事件库升级](docs/local-v2.md)。
 
 ## 安全与信任语义
 
