@@ -105,13 +105,8 @@ func (s *TimeService) eventSourceStatus(ctx context.Context, e plane.Event, byID
 				status = "unknown"
 				continue
 			}
-			var currentRevision string
-			err := s.Store.DB().QueryRowContext(ctx, `SELECT a.transcript_revision
-				FROM turns t JOIN attachment_turns at ON at.turn_id=t.id
-				JOIN source_attachments a ON a.id=at.attachment_id
-				WHERE t.id=? AND a.active=1
-				AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient')`, turnID).Scan(&currentRevision)
-			if errors.Is(err, sql.ErrNoRows) || err == nil && currentRevision != revision {
+			source, err := s.Store.CurrentTurnSource(ctx, turnID)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && source.Revision != revision {
 				status = "source_stale"
 			} else if err != nil {
 				return "", err
@@ -252,23 +247,17 @@ func (s *TimeService) validateEvidence(ctx context.Context, evidence []EvidenceR
 		if strings.TrimSpace(ref.TurnID) == "" || strings.TrimSpace(ref.Revision) == "" {
 			return nil, nil, errors.New("turn_id and revision required")
 		}
-		var conversationID, revision string
-		err := s.Store.DB().QueryRowContext(ctx, `SELECT t.conversation_id,a.transcript_revision
-			FROM turns t JOIN attachment_turns at ON at.turn_id=t.id
-			JOIN source_attachments a ON a.id=at.attachment_id
-			WHERE t.id=? AND a.active=1
-			AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient')`, ref.TurnID).
-			Scan(&conversationID, &revision)
+		source, err := s.Store.CurrentTurnSource(ctx, ref.TurnID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, fmt.Errorf("source turn %q is missing, superseded or ambient", ref.TurnID)
 		}
 		if err != nil {
 			return nil, nil, err
 		}
-		if revision != ref.Revision {
+		if source.Revision != ref.Revision {
 			return nil, nil, fmt.Errorf("source revision does not match current turn %q", ref.TurnID)
 		}
-		conversations[conversationID] = true
+		conversations[source.ConversationID] = true
 		refs = append(refs, ref.TurnID+"@"+ref.Revision)
 	}
 	ids := make([]string, 0, len(conversations))

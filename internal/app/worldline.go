@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -273,70 +272,33 @@ func (s *WorldlineService) project(ctx context.Context, scope string) ([]Worldli
 }
 
 func (s *WorldlineService) readSources(ctx context.Context) ([]worldlineSource, error) {
-	db := s.Time.Store.DB()
-	topicRows, err := db.QueryContext(ctx, `SELECT id,title FROM topics ORDER BY id`)
+	topicTitle, err := s.Time.Store.TopicTitles(ctx)
 	if err != nil {
 		return nil, err
 	}
-	topicTitle := map[string]string{}
-	for topicRows.Next() {
-		var id, title string
-		if err := topicRows.Scan(&id, &title); err != nil {
-			topicRows.Close()
-			return nil, err
-		}
-		topicTitle[id] = title
-	}
-	if err := topicRows.Err(); err != nil {
-		topicRows.Close()
-		return nil, err
-	}
-	if err := topicRows.Close(); err != nil {
-		return nil, err
-	}
-	rows, err := db.QueryContext(ctx, `SELECT n.id,n.conversation_id,n.kind,n.summary,n.annotation_version,n.topic_ids_json,
-		t.id,t.recording_id,t.content,t.global_start_ms,t.speaker_scoped_id,a.transcript_revision,
-		r.recording_started_at,r.absolute_time_known
-		FROM notes n JOIN note_evidence ne ON ne.note_id=n.id
-		JOIN turns t ON t.id=ne.turn_id JOIN attachment_turns at ON at.turn_id=t.id
-		JOIN source_attachments a ON a.id=at.attachment_id AND a.active=1
-		JOIN recordings r ON r.id=t.recording_id
-		WHERE NOT `+memory.NoteStalePredicate("n")+` AND `+memory.CurrentSpeechTurnPredicate("t")+`
-		AND NOT EXISTS(SELECT 1 FROM note_evidence ne2 JOIN turn_classes tc2 ON tc2.turn_id=ne2.turn_id AND tc2.class='ambient' WHERE ne2.note_id=n.id)
-		ORDER BY n.id,ne.ordinal,a.transcript_revision`)
+	rows, err := s.Time.Store.WorldlineSourceRows(ctx)
 	if err != nil {
 		return nil, err
 	}
 	byID := map[string]*worldlineSource{}
 	projectionCache := map[string]map[string]string{}
 	order := []string{}
-	for rows.Next() {
-		var noteID, conversationID, kind, summary, annotationVersion, topicsJSON string
-		var turnID, recordingID, text, revision string
-		var scopedSpeaker sql.NullString
-		var startMS sql.NullInt64
-		var started sql.NullString
-		var absolute bool
-		if err := rows.Scan(&noteID, &conversationID, &kind, &summary, &annotationVersion, &topicsJSON,
-			&turnID, &recordingID, &text, &startMS, &scopedSpeaker, &revision, &started, &absolute); err != nil {
-			rows.Close()
-			return nil, err
-		}
+	for _, row := range rows {
+		noteID := row.NoteID
 		base := byID[noteID]
 		if base == nil {
 			var topicIDs []string
-			if err := json.Unmarshal([]byte(topicsJSON), &topicIDs); err != nil {
-				rows.Close()
+			if err := json.Unmarshal([]byte(row.TopicsJSON), &topicIDs); err != nil {
 				return nil, fmt.Errorf("decode note topic IDs: %w", err)
 			}
 			category, categoryKey := "facts", "facts"
-			if kind != "observation" {
+			if row.Kind != "observation" {
 				category, categoryKey = "plans", "plans"
 			}
-			sourceVersion := annotationVersion + "-" + shortHash(kind+"\x00"+summary+"\x00"+topicsJSON)
+			sourceVersion := row.AnnotationVersion + "-" + shortHash(row.Kind+"\x00"+row.Summary+"\x00"+row.TopicsJSON)
 			claimID := "claim-" + shortHash(noteID)
 			base = &worldlineSource{topicIDs: topicIDs, topicTitles: map[string]string{}, claim: WorldlineClaim{
-				ID: claimID, Version: sourceVersion, Summary: summary, Kind: kind, Status: "unconfirmed",
+				ID: claimID, Version: sourceVersion, Summary: row.Summary, Kind: row.Kind, Status: "unconfirmed",
 				TimeBasis: "unknown", TimePrecision: "unknown", ChangeType: "report", Evidence: []WorldlineEvidence{}, ConflictWith: []string{},
 				CategoryKey: categoryKey, Metadata: map[string]any{"source_note_id": noteID, "source_note_version": sourceVersion},
 			}}
@@ -351,12 +313,12 @@ func (s *WorldlineService) readSources(ctx context.Context) ([]worldlineSource, 
 				base.topicTitles[topicID] = title
 			}
 		}
-		evidence := WorldlineEvidence{TurnID: turnID, Revision: revision, ConversationID: conversationID, RecordingID: recordingID, Text: text}
-		if scopedSpeaker.Valid {
-			evidence.ScopedSpeaker = scopedSpeaker.String
+		evidence := WorldlineEvidence{TurnID: row.TurnID, Revision: row.Revision, ConversationID: row.ConversationID, RecordingID: row.RecordingID, Text: row.Text}
+		if row.SpeakerScopedID != nil {
+			evidence.ScopedSpeaker = *row.SpeakerScopedID
 		}
-		if startMS.Valid {
-			v := startMS.Int64
+		if row.GlobalStartMS != nil {
+			v := *row.GlobalStartMS
 			evidence.OffsetMS = &v
 		}
 		duplicate := false
@@ -369,28 +331,21 @@ func (s *WorldlineService) readSources(ctx context.Context) ([]worldlineSource, 
 		if !duplicate {
 			base.claim.Evidence = append(base.claim.Evidence, evidence)
 		}
-		if absolute && started.Valid {
-			if start, err := memory.ParseStartedAt(started.String); err == nil && start != nil {
+		if row.AbsoluteTimeKnown && row.RecordingStartedAt != nil {
+			if start, err := memory.ParseStartedAt(*row.RecordingStartedAt); err == nil && start != nil {
 				mentioned := start.UTC()
-				if startMS.Valid {
-					mentioned = mentioned.Add(time.Duration(startMS.Int64) * time.Millisecond)
+				if row.GlobalStartMS != nil {
+					mentioned = mentioned.Add(time.Duration(*row.GlobalStartMS) * time.Millisecond)
 				}
 				if base.claim.MentionedAt == nil || mentioned.Before(*base.claim.MentionedAt) {
 					base.claim.MentionedAt = &mentioned
 				}
-				if derived := relativeWorldlineDate(text, mentioned); len(derived) > 0 {
+				if derived := relativeWorldlineDate(row.Text, mentioned); len(derived) > 0 {
 					prior, _ := base.claim.Metadata["derived_dates"].([]string)
 					base.claim.Metadata["derived_dates"] = append(prior, derived...)
 				}
 			}
 		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
 	}
 	// Resolve confirmed identities only after releasing the transcript cursor;
 	// the SQLite store intentionally has a single connection in many setups.
@@ -672,27 +627,20 @@ func (s *WorldlineService) factClaim(ctx context.Context, event plane.Event, all
 		if at < 1 || at == len(ref)-1 {
 			return WorldlineClaim{}, false
 		}
-		var conv, rec, text string
-		var revision string
-		var offset sql.NullInt64
-		var scoped sql.NullString
-		err := s.Time.Store.DB().QueryRowContext(ctx, `SELECT t.conversation_id,t.recording_id,t.content,t.global_start_ms,a.transcript_revision,t.speaker_scoped_id
-			FROM turns t JOIN attachment_turns at ON at.turn_id=t.id
-			JOIN source_attachments a ON a.id=at.attachment_id AND a.active=1
-			WHERE t.id=? AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient')`, ref[:at]).Scan(&conv, &rec, &text, &offset, &revision, &scoped)
-		if err != nil || revision != ref[at+1:] {
+		turn, err := s.Time.Store.WorldlineEvidenceTurn(ctx, ref[:at])
+		if err != nil || turn.Revision != ref[at+1:] {
 			return WorldlineClaim{}, false
 		}
-		ev := WorldlineEvidence{TurnID: ref[:at], Revision: revision, ConversationID: conv, RecordingID: rec, Text: text}
-		if scoped.Valid {
-			projection, err := s.Time.Store.SpeakerProjection(ctx, rec, revision)
+		ev := WorldlineEvidence{TurnID: ref[:at], Revision: turn.Revision, ConversationID: turn.ConversationID, RecordingID: turn.RecordingID, Text: turn.Text}
+		if turn.SpeakerScopedID != nil {
+			projection, err := s.Time.Store.SpeakerProjection(ctx, turn.RecordingID, turn.Revision)
 			if err != nil {
 				return WorldlineClaim{}, false
 			}
-			ev.SubjectID = projection[scoped.String]
+			ev.SubjectID = projection[*turn.SpeakerScopedID]
 		}
-		if offset.Valid {
-			v := offset.Int64
+		if turn.GlobalStartMS != nil {
+			v := *turn.GlobalStartMS
 			ev.OffsetMS = &v
 		}
 		evidence = append(evidence, ev)
@@ -1283,8 +1231,7 @@ func (s *WorldlineService) validateChangeEvidence(ctx context.Context, claim *Wo
 		return errors.New("change requires current source evidence")
 	}
 	for _, ref := range evidence {
-		var recording, scopedValue string
-		err := s.Time.Store.DB().QueryRowContext(ctx, `SELECT t.recording_id,t.speaker_scoped_id FROM turns t JOIN attachment_turns at ON at.turn_id=t.id JOIN source_attachments a ON a.id=at.attachment_id AND a.active=1 WHERE t.id=? AND a.transcript_revision=? AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient')`, ref.TurnID, ref.Revision).Scan(&recording, &scopedValue)
+		recording, scopedValue, err := s.Time.Store.CurrentSpeakerAtRevision(ctx, ref.TurnID, ref.Revision)
 		if err != nil {
 			return fmt.Errorf("change evidence is not current: %w", err)
 		}

@@ -385,13 +385,7 @@ func (s *DecisionTrailService) resolveEvidence(ctx context.Context, evidence []D
 			reasons = appendUnique(reasons, "source_unknown")
 			continue
 		}
-		var conversationID, recordingID, revision string
-		err := s.Time.Store.DB().QueryRowContext(ctx, `SELECT t.conversation_id, t.recording_id, a.transcript_revision
-			FROM turns t JOIN attachment_turns at ON at.turn_id=t.id
-			JOIN source_attachments a ON a.id=at.attachment_id
-			WHERE t.id=? AND a.active=1
-			AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient')`, evidence[i].TurnID).
-			Scan(&conversationID, &recordingID, &revision)
+		source, err := s.Time.Store.CurrentTurnSource(ctx, evidence[i].TurnID)
 		if errors.Is(err, sql.ErrNoRows) {
 			status = "stale"
 			evidence[i].SourceStatus = "stale"
@@ -401,9 +395,9 @@ func (s *DecisionTrailService) resolveEvidence(ctx context.Context, evidence []D
 		if err != nil {
 			return "unknown", []string{"source_unknown"}
 		}
-		evidence[i].ConversationID = conversationID
-		evidence[i].RecordingID = recordingID
-		if revision != evidence[i].Revision {
+		evidence[i].ConversationID = source.ConversationID
+		evidence[i].RecordingID = source.RecordingID
+		if source.Revision != evidence[i].Revision {
 			status = "stale"
 			evidence[i].SourceStatus = "stale"
 			reasons = appendUnique(reasons, "source_invalidated")

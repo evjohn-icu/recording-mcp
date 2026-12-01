@@ -544,12 +544,11 @@ func (s *WorldlineService) verifyDurablePairSources(ctx context.Context, pair se
 			return errors.New("invalid source note version")
 		}
 		id, want := raw[:at], raw[at+1:]
-		var annotationVersion, kind, summary, topics string
-		err := s.Time.Store.DB().QueryRowContext(ctx, `SELECT n.annotation_version,n.kind,n.summary,n.topic_ids_json FROM notes n LEFT JOIN derived_artifacts da ON da.kind='note' AND da.artifact_id=n.id WHERE n.id=? AND COALESCE(da.stale,0)=0`, id).Scan(&annotationVersion, &kind, &summary, &topics)
+		snapshot, err := s.Time.Store.SourceNoteSnapshot(ctx, id)
 		if err != nil {
 			return errors.New("worldline source note changed or was removed")
 		}
-		got := annotationVersion + "-" + shortHash(kind+"\x00"+summary+"\x00"+topics)
+		got := snapshot.AnnotationVersion + "-" + shortHash(snapshot.Kind+"\x00"+snapshot.Summary+"\x00"+snapshot.TopicsJSON)
 		if got != want {
 			return errors.New("worldline source note version changed")
 		}
@@ -566,8 +565,7 @@ func (s *WorldlineService) verifyDurablePairSources(ctx context.Context, pair se
 		if !hasExpected {
 			continue
 		}
-		var recording, scoped string
-		err := s.Time.Store.DB().QueryRowContext(ctx, `SELECT t.recording_id,COALESCE(t.speaker_scoped_id,'') FROM turns t JOIN attachment_turns at ON at.turn_id=t.id JOIN source_attachments a ON a.id=at.attachment_id AND a.active=1 WHERE t.id=? AND a.transcript_revision=?`, ref.TurnID, ref.Revision).Scan(&recording, &scoped)
+		recording, scoped, err := s.Time.Store.SpeakerAtRevision(ctx, ref.TurnID, ref.Revision)
 		if err != nil {
 			return err
 		}
