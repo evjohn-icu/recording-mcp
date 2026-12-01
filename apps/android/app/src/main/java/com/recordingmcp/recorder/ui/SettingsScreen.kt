@@ -106,6 +106,7 @@ fun SettingsScreen(graph: Graph) {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("设备配对", style = MaterialTheme.typography.titleSmall)
+                Text("每次配对只上传属于该配对的录音。撤销或重新配对后，旧录音的上传、完成确认和云端操作暂停；旧文件仍可导出，不会自动发往新目标。", style = MaterialTheme.typography.bodySmall)
                 if (deviceId != null) {
                     Text("已配对：$deviceId", style = MaterialTheme.typography.bodySmall)
                     OutlinedButton(onClick = {

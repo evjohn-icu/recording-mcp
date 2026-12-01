@@ -13,6 +13,7 @@ __pycache__/
 /context-memory
 /context-worker
 /.venv-asr/
+/.venv-whisper/
 /.cache/
 .DS_Store
 .env

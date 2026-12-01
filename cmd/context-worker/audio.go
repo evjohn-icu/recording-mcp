@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -14,11 +13,13 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/audioanalysis"
-	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
 	"recordingmcp/internal/worker"
+	"recordingmcp/internal/workerstatus"
 )
 
 // audioStage adapts one audio-analysis capability to the worker Executor
@@ -76,7 +77,7 @@ func buildAudioStages(configPath string, db *sql.DB, store *memory.Store, audioD
 		}
 		if strings.HasPrefix(strings.ToLower(resolved.Device), "cuda") {
 			analyzer.VRAMFreeMiB = func(context.Context) (int, error) {
-				_, _, free := cloudsync.GPUInfo()
+				_, _, free := asrprovider.GPUInfo()
 				return free, nil
 			}
 		}
@@ -107,11 +108,11 @@ func buildAudioStages(configPath string, db *sql.DB, store *memory.Store, audioD
 // stage without a claimant that also has no ingest/ASR claimant anywhere has
 // no dependent to unblock.
 func recoverAudioStages(ctx context.Context, audioStore *audioanalysis.Store, enabled []string, unavailable map[string]string, now time.Time) error {
-	live, err := liveWorkerStages(ctx, audioStore.DB, now)
+	live, err := workerstatus.LiveStages(ctx, audioStore.DB, now)
 	if err != nil {
 		return err
 	}
-	if !live["ingest"] && !live["asr"] {
+	if !live[jobproto.StageIngest] && !live[jobproto.StageASR] {
 		return nil
 	}
 	protected := map[string]bool{}
@@ -152,33 +153,6 @@ func recoverAudioStages(ctx context.Context, audioStore *audioanalysis.Store, en
 		}
 	}
 	return nil
-}
-
-// liveWorkerStages returns the union of stages that live workers — heartbeats
-// at most 30 seconds old, inclusive — still claim.
-func liveWorkerStages(ctx context.Context, db *sql.DB, now time.Time) (map[string]bool, error) {
-	rows, err := db.QueryContext(ctx,
-		`SELECT stages_json FROM worker_heartbeats WHERE last_seen_at >= ?`,
-		now.Add(-30*time.Second).UnixMilli())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	valid := map[string]bool{}
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, err
-		}
-		var stages []string
-		if err := json.Unmarshal([]byte(raw), &stages); err != nil {
-			continue
-		}
-		for _, stage := range stages {
-			valid[stage] = true
-		}
-	}
-	return valid, rows.Err()
 }
 
 // recordingAudioResolver serves the requested PCM window from the managed

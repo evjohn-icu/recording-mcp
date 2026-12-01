@@ -4,6 +4,7 @@ import { getEvidence, getItem } from '../api/client'
 import type { AudioStatus, EvidenceTurn } from '../api/types'
 import { StateView } from './StateView'
 import { useAudio } from './AudioBar'
+import { speakerLabel } from '../speaker'
 
 function turnTime(turn: EvidenceTurn): string {
   if (turn.global_start_ms === null || !Number.isFinite(turn.global_start_ms)) return '时间未知'
@@ -71,7 +72,7 @@ export function EvidencePanel({ turnId, onClose }: { turnId: string; onClose: ()
                   <article className={`evidence-turn ${turn.is_target ? 'evidence-target' : ''}`.trim()} key={turn.id}>
                     <header>
                       <span>{turnTime(turn)}</span>
-                      <span>{speaker && confirmed ? `${turn.speaker_scoped_id || ''}${turn.speaker_scoped_id ? '（' : ''}${speaker}${turn.speaker_scoped_id ? '）' : ''}` : turn.speaker_scoped_id ? `${turn.speaker_scoped_id} · 未确认身份` : '未确认身份'}</span>
+                      <span>{speaker && confirmed ? `${turn.speaker_scoped_id ? `${speakerLabel(turn.speaker_scoped_id)}（` : ''}${speaker}${turn.speaker_scoped_id ? '）' : ''}` : turn.speaker_scoped_id ? `${speakerLabel(turn.speaker_scoped_id)} · 未确认身份` : '未确认身份'}</span>
                       {turn.is_target && <span className="target-tag">目标轮次</span>}
                     </header>
                     <p>{turn.text}</p>

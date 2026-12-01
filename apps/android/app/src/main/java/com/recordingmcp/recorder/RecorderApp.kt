@@ -4,7 +4,6 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import com.recordingmcp.recorder.data.db.AppDatabase
-import com.recordingmcp.recorder.data.remote.IngestApi
 import com.recordingmcp.recorder.data.settings.SettingsStore
 import com.recordingmcp.recorder.sync.UploadScheduler
 import java.io.File
@@ -24,11 +23,6 @@ class Graph private constructor(context: android.content.Context) {
     /** 录音根目录：filesDir/recordings/<recordingId>/chunk-NNNNN.pcm */
     val audioRoot: File get() = File(appContext.filesDir, "recordings")
 
-    /** 每次 API 访问重建（serverUrl/token 可能在设置页变更）。 */
-    fun api(): IngestApi = IngestApi(
-        baseUrl = settings.serverUrl(),
-        tokenProvider = { settings.deviceToken() },
-    )
 
     companion object {
         @Volatile

@@ -37,10 +37,10 @@ for name, model in pins.items():
     print(f"fetching {name}: {model['repo_id']}@{model['revision']}", flush=True)
     path = Path(snapshot_download(repo_id=model["repo_id"], revision=model["revision"],
                                   cache_dir=cache, allow_patterns=None))
-    expected = model.get("safetensors_sha256")
+    expected = model.get("safetensors_sha256") or model.get("model_bin_sha256")
     status = "no digest pin"
     if expected:
-        weights = path / "model.safetensors"
+        weights = path / ("model.safetensors" if model.get("safetensors_sha256") else "model.bin")
         if not weights.exists():
             status = f"MISSING {weights}"
             failed = True

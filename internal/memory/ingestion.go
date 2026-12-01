@@ -13,13 +13,11 @@ import (
 	"time"
 
 	"recordingmcp/internal/asrinput"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/process"
+	"recordingmcp/internal/retention"
 	"recordingmcp/internal/turnclass"
 )
-
-// extractProcessorVersion versions the extract-stage job identity so that a
-// change to the extract pipeline starts a fresh, disjoint idempotency key.
-const extractProcessorVersion = "extract-v1"
 
 // IngestReport describes one immutable, final transcript segment snapshot.
 type IngestReport struct {
@@ -110,6 +108,19 @@ func semanticRawJSONHash(raw []byte) (string, error) {
 // IngestTranscript stores only final, complete segment results. Replays are idempotent;
 // a different payload for the same revision, or an unannounced revision, is rejected.
 func (s *Store) IngestTranscript(ctx context.Context, result asrinput.Result) (IngestReport, error) {
+	return s.ingestTranscript(ctx, result, nil)
+}
+
+// IngestASRJobTranscript verifies worker ownership in the same transaction
+// that stores the transcript and enqueues its derived work.
+func (s *Store) IngestASRJobTranscript(ctx context.Context, result asrinput.Result, checkLease func(*sql.Tx) error) (IngestReport, error) {
+	if checkLease == nil {
+		return IngestReport{}, errors.New("ASR transcript ingestion requires a lease check")
+	}
+	return s.ingestTranscript(ctx, result, checkLease)
+}
+
+func (s *Store) ingestTranscript(ctx context.Context, result asrinput.Result, checkLease func(*sql.Tx) error) (IngestReport, error) {
 	src := result.Source
 	if result.ContractVersion != asrinput.ContractVersion {
 		return IngestReport{}, fmt.Errorf("unsupported ASR input contract %q", result.ContractVersion)
@@ -152,6 +163,11 @@ func (s *Store) IngestTranscript(ctx context.Context, result asrinput.Result) (I
 		return IngestReport{}, err
 	}
 	defer tx.Rollback()
+	if checkLease != nil {
+		if err := checkLease(tx); err != nil {
+			return IngestReport{}, err
+		}
+	}
 	var oldHash, oldResult string
 	err = tx.QueryRowContext(ctx, "SELECT content_sha256,result_json FROM source_attachments WHERE recording_id=? AND segment_id=? AND transcript_revision=?", recordingID, src.SegmentID, src.TranscriptRevision).Scan(&oldHash, &oldResult)
 	if err == nil {
@@ -245,7 +261,7 @@ func (s *Store) IngestTranscript(ctx context.Context, result asrinput.Result) (I
 		// A revision replacement invalidates every speaker-mapping run pinned
 		// to the replaced attachment. Pure acoustic runs stay valid, and the
 		// new attachment id is not part of the snapshot yet.
-		if err := invalidateAudioMappingRunsTx(ctx, tx, supersededID); err != nil {
+		if err := retention.InvalidateSpeakerMappingTx(ctx, tx, supersededID); err != nil {
 			return IngestReport{}, err
 		}
 	}
@@ -303,12 +319,14 @@ func (s *Store) IngestTranscript(ctx context.Context, result asrinput.Result) (I
 			return IngestReport{}, err
 		}
 	}
-	payload, err := json.Marshal(struct {
-		ConversationID string   `json:"conversation_id"`
-		RecordingID    string   `json:"recording_id"`
-		SegmentID      string   `json:"segment_id"`
-		TurnIDs        []string `json:"turn_ids"`
-	}{
+	// The diarization speaker projection follows the current revision: a
+	// supersede or a new segment re-attributes the recording's turns against
+	// the current diarization run (a no-op when none exists). The immutable
+	// asrinput snapshot is never touched.
+	if err := RefreshSpeakerTurnMapTx(ctx, tx, recordingID); err != nil {
+		return IngestReport{}, err
+	}
+	payload, err := json.Marshal(jobproto.ExtractPayload{
 		ConversationID: conversationID,
 		RecordingID:    recordingID,
 		SegmentID:      src.SegmentID,
@@ -318,9 +336,9 @@ func (s *Store) IngestTranscript(ctx context.Context, result asrinput.Result) (I
 		return IngestReport{}, err
 	}
 	if _, _, err := process.EnqueueTx(ctx, tx, process.Spec{
-		Stage:           "extract",
+		Stage:           jobproto.StageExtract,
 		InputSnapshotID: attachmentID,
-		IdempotencyKey:  stableKey("job", "extract", attachmentID, extractProcessorVersion),
+		IdempotencyKey:  stableKey("job", jobproto.StageExtract, attachmentID, jobproto.ExtractProcessorVersion),
 		PayloadJSON:     string(payload),
 		MaxAttempts:     3,
 	}, time.Now()); err != nil {
@@ -328,14 +346,12 @@ func (s *Store) IngestTranscript(ctx context.Context, result asrinput.Result) (I
 	}
 	// Raw turns are retrievable before any distillation: the embed job runs in
 	// the same transaction so even a generator-off worker indexes the transcript.
-	embedPayload, err := json.Marshal(struct {
-		ConversationID string `json:"conversation_id"`
-	}{ConversationID: conversationID})
+	embedPayload, err := json.Marshal(jobproto.EmbedPayload{ConversationID: conversationID})
 	if err != nil {
 		return IngestReport{}, err
 	}
 	if _, _, err := process.EnqueueTx(ctx, tx, process.Spec{
-		Stage:           "embed",
+		Stage:           jobproto.StageEmbed,
 		InputSnapshotID: conversationID,
 		IdempotencyKey:  "embed|" + attachmentID,
 		PayloadJSON:     string(embedPayload),
@@ -419,7 +435,7 @@ func (s *Store) GetProcessingStatus(ctx context.Context, conversationID string) 
 func deriveASRProgress(ctx context.Context, db *sql.DB, conversationID string, out *ProcessingStatus) error {
 	out.ASRState = "none"
 	var payloadJSON string
-	err := db.QueryRowContext(ctx, `SELECT payload_json FROM processing_jobs WHERE stage='asr' AND input_snapshot_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1`, conversationID).Scan(&payloadJSON)
+	err := db.QueryRowContext(ctx, `SELECT payload_json FROM processing_jobs WHERE stage=? AND input_snapshot_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobproto.StageASR, conversationID).Scan(&payloadJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -530,7 +546,7 @@ func unionIntervals(intervals [][2]int64) int64 {
 // flight stays pending until it lands.
 func deriveIndexingStatus(ctx context.Context, db *sql.DB, conversationID string) (string, error) {
 	var jobID, jobStatus string
-	err := db.QueryRowContext(ctx, `SELECT id, status FROM processing_jobs WHERE stage='embed' AND input_snapshot_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1`, conversationID).Scan(&jobID, &jobStatus)
+	err := db.QueryRowContext(ctx, `SELECT id, status FROM processing_jobs WHERE stage=? AND input_snapshot_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobproto.StageEmbed, conversationID).Scan(&jobID, &jobStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "pending", nil
 	}
@@ -541,8 +557,8 @@ func deriveIndexingStatus(ctx context.Context, db *sql.DB, conversationID string
 	case "failed":
 		return "failed", nil
 	case "succeeded":
-		var resultRef *string
-		if e := db.QueryRowContext(ctx, `SELECT result_ref FROM processing_attempts WHERE job_id=? ORDER BY attempt DESC LIMIT 1`, jobID).Scan(&resultRef); e == nil && resultRef != nil && strings.HasPrefix(*resultRef, "embed:skipped") {
+		resultRef, err := process.GetResultRef(ctx, db, jobID)
+		if err == nil && resultRef.Valid && strings.HasPrefix(resultRef.String, "embed:skipped") {
 			return "disabled", nil
 		}
 		return "ready", nil
@@ -551,41 +567,4 @@ func deriveIndexingStatus(ctx context.Context, db *sql.DB, conversationID string
 		// later embed job lands.
 		return "pending", nil
 	}
-}
-
-// invalidateAudioMappingRunsTx invalidates every speaker-mapping run pinned to
-// the superseded attachment and clears its head. Pure acoustic runs are not
-// pinned to attachments and stay valid. The SQL lives here (not in
-// audioanalysis) so the memory package keeps no dependency on the analysis
-// package.
-func invalidateAudioMappingRunsTx(ctx context.Context, tx *sql.Tx, attachmentID string) error {
-	rows, err := tx.QueryContext(ctx,
-		`SELECT id FROM audio_analysis_runs WHERE capability='speaker' AND EXISTS (SELECT 1 FROM json_each(source_attachment_ids_json) e WHERE e.value=?)`,
-		attachmentID)
-	if err != nil {
-		return err
-	}
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE audio_analysis_runs SET status='invalidated',active=0,updated_at=? WHERE id=?`,
-			time.Now().UnixMilli(), id); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE audio_analysis_heads SET current_run_id=NULL WHERE current_run_id=?`, id); err != nil {
-			return err
-		}
-	}
-	return nil
 }

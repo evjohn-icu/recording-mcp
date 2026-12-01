@@ -11,8 +11,8 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"recordingmcp/internal/memorylink"
 	"recordingmcp/internal/migrations"
-	"recordingmcp/internal/pipeline"
 )
 
 // seededDBPath creates a migrated SQLite database in a temp dir, inserts the
@@ -89,7 +89,7 @@ func TestRunPersistsValidatedLink(t *testing.T) {
 		t.Fatalf("unexpected stdout: %q", out.String())
 	}
 
-	links, err := pipeline.ListLinks(context.Background(), openReadDB(t, dbPath), pipeline.LinkFilter{Status: "proposed"})
+	links, err := memorylink.ListLinks(context.Background(), openReadDB(t, dbPath), memorylink.LinkFilter{Status: "proposed"})
 	if err != nil {
 		t.Fatalf("list links: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestRunDryRunWritesNothing(t *testing.T) {
 		t.Fatalf("unexpected stdout: %q", out.String())
 	}
 
-	links, err := pipeline.ListLinks(context.Background(), openReadDB(t, dbPath), pipeline.LinkFilter{})
+	links, err := memorylink.ListLinks(context.Background(), openReadDB(t, dbPath), memorylink.LinkFilter{})
 	if err != nil {
 		t.Fatalf("list links: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestRunRejectsInvalidProposalsButExitsZero(t *testing.T) {
 		t.Fatalf("expected two rejected lines, got %q", out.String())
 	}
 
-	links, err := pipeline.ListLinks(context.Background(), openReadDB(t, dbPath), pipeline.LinkFilter{})
+	links, err := memorylink.ListLinks(context.Background(), openReadDB(t, dbPath), memorylink.LinkFilter{})
 	if err != nil {
 		t.Fatalf("list links: %v", err)
 	}
@@ -192,7 +192,7 @@ func TestRunRejectsMissingInputFile(t *testing.T) {
 // reject unknown fields.
 func TestProposalJSONFieldNames(t *testing.T) {
 	path := writeProposals(t, validProposalJSON)
-	proposals, err := pipeline.DecodeProposalFile(path)
+	proposals, err := memorylink.DecodeProposalFile(path)
 	if err != nil {
 		t.Fatalf("DecodeProposalFile: %v", err)
 	}
@@ -208,11 +208,11 @@ func TestProposalJSONFieldNames(t *testing.T) {
 	}
 
 	unknown := writeProposals(t, `{"proposals":[{"kind":"topic_link","from_topic_id":"topic:a","to_topic_id":"topic:b","relation":"same_topic","reason":"r","evidence_turn_ids":["turn:1"],"confidence":0.5,"extra":true}]}`)
-	if _, err := pipeline.DecodeProposalFile(unknown); err == nil {
+	if _, err := memorylink.DecodeProposalFile(unknown); err == nil {
 		t.Fatal("decoder accepted an unknown field")
 	}
 	trailing := writeProposals(t, validProposalJSON+` {"proposals":[]}`)
-	if _, err := pipeline.DecodeProposalFile(trailing); err == nil {
+	if _, err := memorylink.DecodeProposalFile(trailing); err == nil {
 		t.Fatal("decoder accepted trailing content")
 	}
 }
@@ -251,7 +251,7 @@ func TestRunReportsReproposalOutcomes(t *testing.T) {
 	if !strings.Contains(out.String(), "(refreshed pending suggestion)") || !strings.Contains(out.String(), "written=1") {
 		t.Fatalf("refresh stdout: %q", out.String())
 	}
-	links, err := pipeline.ListLinks(context.Background(), openReadDB(t, dbPath), pipeline.LinkFilter{})
+	links, err := memorylink.ListLinks(context.Background(), openReadDB(t, dbPath), memorylink.LinkFilter{})
 	if err != nil || len(links) != 1 {
 		t.Fatalf("list links: %+v %v", links, err)
 	}
@@ -261,7 +261,7 @@ func TestRunReportsReproposalOutcomes(t *testing.T) {
 
 	// A reviewer's rejection is sticky: the same proposal is reported as held
 	// instead of quietly re-opening the link.
-	if _, err := pipeline.ReviewLink(context.Background(), openReadDB(t, dbPath), links[0].ID, pipeline.ReviewReject); err != nil {
+	if _, err := memorylink.ReviewLink(context.Background(), openReadDB(t, dbPath), links[0].ID, memorylink.ReviewReject); err != nil {
 		t.Fatalf("reject link: %v", err)
 	}
 	out.Reset()
@@ -271,7 +271,7 @@ func TestRunReportsReproposalOutcomes(t *testing.T) {
 	if !strings.Contains(out.String(), "(rejected earlier; unchanged)") || !strings.Contains(out.String(), "written=0") {
 		t.Fatalf("held stdout: %q", out.String())
 	}
-	after, err := pipeline.ListLinks(context.Background(), openReadDB(t, dbPath), pipeline.LinkFilter{})
+	after, err := memorylink.ListLinks(context.Background(), openReadDB(t, dbPath), memorylink.LinkFilter{})
 	if err != nil || len(after) != 1 || after[0].Status != "rejected" || after[0].Reason != links[0].Reason {
 		t.Fatalf("rejected link changed: %+v %v", after, err)
 	}
@@ -293,7 +293,7 @@ func TestRunFoldsReversedSymmetricProposals(t *testing.T) {
 	if !strings.Contains(out.String(), "accepted=2 rejected=0 written=1") {
 		t.Fatalf("stdout: %q, want accepted=2 rejected=0 written=1", out.String())
 	}
-	links, err := pipeline.ListLinks(context.Background(), openReadDB(t, dbPath), pipeline.LinkFilter{})
+	links, err := memorylink.ListLinks(context.Background(), openReadDB(t, dbPath), memorylink.LinkFilter{})
 	if err != nil || len(links) != 1 {
 		t.Fatalf("stored links = %+v, %v; want one row", links, err)
 	}

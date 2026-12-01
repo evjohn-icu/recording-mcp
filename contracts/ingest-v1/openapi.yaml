@@ -268,6 +268,7 @@ paths:
     delete:
       tags: [device]
       summary: Delete recording (tombstone + best-effort R2 purge; idempotent)
+      description: The tombstone and recording.deleted event MUST commit before any R2 purge. A failed database transaction MUST NOT delete acknowledged audio.
       security: [{ deviceAuth: [] }]
       responses:
         '200': { description: Deleted (or already deleted), content: { application/json: { schema: { $ref: '#/components/schemas/RecordingDetail' } } } }
@@ -281,6 +282,7 @@ paths:
     put:
       tags: [device]
       summary: Upload raw PCM chunk (durable ACK only after R2 + manifest + event)
+      description: Concurrent uploads MUST preserve the acknowledged bytes for each recording_id and seq. Identical bytes replay successfully; different bytes return conflict_checksum. Manifest and event insertion MUST recheck that the recording still accepts new chunks.
       security: [{ deviceAuth: [] }]
       parameters:
         - { $ref: '#/components/headers/chunkMeta' }
@@ -303,6 +305,7 @@ paths:
     post:
       tags: [device]
       summary: Finalize recording; refuses with sequence_gap when chunks are missing
+      description: All chunk offsets, including the final chunk, MUST form a continuous chain starting at zero. State transition, manifest validation and recording.finished emission MUST be atomic; deleted recordings return recording_not_found.
       security: [{ deviceAuth: [] }]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/FinishRequest' } } } }
       responses:

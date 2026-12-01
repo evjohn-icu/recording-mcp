@@ -155,21 +155,10 @@ func (r *HNSWRetriever) Ready(ctx context.Context) (bool, error) {
 	if r == nil || r.Provider == nil || r.DB == nil {
 		return false, nil
 	}
-	r.mu.RLock()
-	idx := r.index
-	r.mu.RUnlock()
-	indexed := idx != nil && len(idx.Nodes) > 0
-	if r.Exact == nil {
-		return indexed, nil
+	if r.Exact != nil {
+		return r.Exact.Ready(ctx)
 	}
-	ready, err := r.Exact.Ready(ctx)
-	if err != nil {
-		return false, err
-	}
-	if indexed {
-		return true, nil
-	}
-	return ready, nil
+	return (&SQLiteRetriever{DB: r.DB, Provider: r.Provider}).Ready(ctx)
 }
 func (r *HNSWRetriever) HasIndex() bool {
 	if r == nil {

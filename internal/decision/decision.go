@@ -129,15 +129,15 @@ func validateAnswers(questions []Question, answers map[string]Answer) []string {
 			continue
 		}
 		if a.Type != q.Type {
-			issues = append(issues, fmt.Sprintf("question %q: answer type %q does not match question type %q", q.ID, a.Type, q.Type))
+			issues = append(issues, fmt.Sprintf("question %q: answer type does not match question type %q", q.ID, q.Type))
 			continue
 		}
 		if !finite(a.Confidence) {
 			issues = append(issues, fmt.Sprintf("question %q: confidence is not finite", q.ID))
 		}
-		for k, v := range a.Distribution {
+		for _, v := range a.Distribution {
 			if !finite(v) {
-				issues = append(issues, fmt.Sprintf("question %q: distribution value for %q is not finite", q.ID, k))
+				issues = append(issues, fmt.Sprintf("question %q: distribution value is not finite", q.ID))
 			}
 		}
 		switch q.Type {
@@ -158,8 +158,8 @@ func validateAnswers(questions []Question, answers map[string]Answer) []string {
 		}
 	}
 	sort.Strings(extras)
-	for _, id := range extras {
-		issues = append(issues, fmt.Sprintf("answer %q: not requested", id))
+	for range extras {
+		issues = append(issues, "answer: not requested")
 	}
 	return issues
 }
@@ -180,14 +180,14 @@ func validateChoice(q Question, a Answer) []string {
 	}
 	for k := range a.Distribution {
 		if _, ok := q.Criteria[k]; !ok {
-			issues = append(issues, fmt.Sprintf("question %q: choice distribution has unknown option %q", q.ID, k))
+			issues = append(issues, fmt.Sprintf("question %q: choice distribution has unknown option", q.ID))
 		}
 	}
 	issues = append(issues, checkSum(q.ID, a.Distribution)...)
 	if a.Choice == "" {
 		issues = append(issues, fmt.Sprintf("question %q: choice answer is empty", q.ID))
 	} else if _, ok := q.Criteria[a.Choice]; !ok {
-		issues = append(issues, fmt.Sprintf("question %q: choice %q is not a criterion", q.ID, a.Choice))
+		issues = append(issues, fmt.Sprintf("question %q: choice is not a criterion", q.ID))
 	}
 	return issues
 }

@@ -183,8 +183,8 @@ func (ix *Indexer) artifactsPage(ctx context.Context, kind, conversationID, afte
 	return out, rows.Err()
 }
 
-// Prune deletes embedding rows whose artifact no longer exists in turns or
-// notes and returns the number of rows removed.
+// Prune deletes vectors whose artifact is missing or superseded and returns
+// the number removed. Ambient isolation remains a query-time filter.
 func (ix *Indexer) Prune(ctx context.Context) (int, error) {
 	return ix.prune(ctx, "")
 }
@@ -203,8 +203,8 @@ func (ix *Indexer) prune(ctx context.Context, conversationID string) (int, error
 		return 0, errors.New("semantic: indexer database is required")
 	}
 	query := `DELETE FROM memory_embeddings
-		WHERE ((kind='turn' AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.id=memory_embeddings.artifact_id))
-		    OR (kind='note' AND NOT EXISTS(SELECT 1 FROM notes n WHERE n.id=memory_embeddings.artifact_id)))`
+		WHERE ((kind='turn' AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.id=memory_embeddings.artifact_id AND ` + memory.CurrentTurnPredicate("t") + `))
+		    OR (kind='note' AND NOT EXISTS(SELECT 1 FROM notes n WHERE n.id=memory_embeddings.artifact_id AND NOT ` + memory.NoteStalePredicate("n") + `)))`
 	args := []any{}
 	if conversationID != "" {
 		query += ` AND conversation_id=?`

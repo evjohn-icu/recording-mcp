@@ -25,7 +25,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/memory"
-	"recordingmcp/internal/pipeline"
+	"recordingmcp/internal/memorylink"
 )
 
 // Kind is the projected object kind.
@@ -678,7 +678,7 @@ ORDER BY tt.topic_id, tt.turn_id`)
 		}
 	}
 
-	links, err := pipeline.ListLinks(ctx, db, pipeline.LinkFilter{Status: pipeline.LinkStatusConfirmed})
+	links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{Status: memorylink.LinkStatusConfirmed})
 	if err != nil {
 		return nil, 0, fmt.Errorf("projection: list links: %w", err)
 	}
@@ -744,7 +744,7 @@ ORDER BY tt.topic_id, tt.turn_id`)
 	return out, linksScanned, nil
 }
 
-func linkInTopicRequest(link pipeline.MemoryLink, req Request) bool {
+func linkInTopicRequest(link memorylink.MemoryLink, req Request) bool {
 	if len(req.TopicIDs) == 0 {
 		return true
 	}

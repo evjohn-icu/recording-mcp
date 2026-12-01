@@ -28,20 +28,3 @@ func scrubDeletedJobs(ctx context.Context, tx *sql.Tx, jobIDs []string, now time
 	}
 	return nil
 }
-
-func consolidationJobIDs(ctx context.Context, tx *sql.Tx, registrationID string) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT job_id FROM consolidation_requests WHERE registration_id=? ORDER BY job_id`, registrationID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}

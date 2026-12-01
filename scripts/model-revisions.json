@@ -9,6 +9,16 @@
       "repo_id": "Qwen/Qwen3-ASR-1.7B",
       "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5"
     },
+    "asr_whisper_large_v3": {
+      "repo_id": "Systran/faster-whisper-large-v3",
+      "revision": "edaa852ec7e145841d8ffdb056a99866b5f0a478",
+      "model_bin_sha256": "69f74147e3334731bc3a76048724833325d2ec74642fb52620eda87352e3d4f1"
+    },
+    "asr_whisper_turbo": {
+      "repo_id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+      "revision": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+      "model_bin_sha256": "e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da"
+    },
     "embed_qwen": {
       "repo_id": "Qwen/Qwen3-Embedding-0.6B",
       "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",

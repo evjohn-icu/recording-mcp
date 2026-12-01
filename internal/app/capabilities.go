@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"recordingmcp/internal/process"
+	"recordingmcp/internal/workerstatus"
 )
 
 // ASRCapability describes whether an upload can be transcribed right now.
@@ -106,11 +106,11 @@ func (s *Service) Capabilities(ctx context.Context) (Capabilities, error) {
 	out.ASR.Provider = provider
 	out.ASR.Configured = provider != "" && provider != "off"
 
-	workers, err := process.ReadHeartbeats(ctx, s.Store.DB(), time.Now(), 30*time.Second)
+	workers, err := workerstatus.ReadHeartbeats(ctx, s.Store.DB(), time.Now(), 30*time.Second)
 	if err != nil {
 		return Capabilities{}, err
 	}
-	var freshest *process.Heartbeat
+	var freshest *workerstatus.Heartbeat
 	for i, w := range workers {
 		if !w.Alive {
 			continue

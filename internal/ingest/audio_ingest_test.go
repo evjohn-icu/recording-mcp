@@ -11,10 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/audioanalysis"
-	"recordingmcp/internal/cloudsync"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
+	"recordingmcp/internal/workerstatus"
 )
 
 // The ingest-side audio tests pin what the ingest stage queues for audio
@@ -115,7 +116,7 @@ func newGatedAudioEnv(t *testing.T, decoder Decoder, audioCfg *audioanalysis.Con
 	t.Cleanup(func() { store.Close() })
 	cfg := Config{
 		Store: store, DB: store.DB(), AudioDir: audio,
-		Decoder: decoder, Transcription: cloudsync.FixtureTranscriber{},
+		Decoder: decoder, Transcription: asrprovider.FixtureTranscriber{},
 		ASRProvider: "fixture", TranscriptRevision: DefaultTranscriptRevision,
 		Audio: audioCfg,
 	}
@@ -157,6 +158,19 @@ func (e *testEnv) firstAudioJob(capability string) (string, bool) {
 		return "", false
 	}
 	return id, true
+}
+
+// Replay fixtures start ASR after its synthetic VAD prerequisite has finished.
+func (e *testEnv) completeVAD() {
+	e.t.Helper()
+	id, ok := e.firstAudioJob(audioanalysis.CapabilityVAD)
+	if !ok {
+		e.t.Fatal("missing VAD prerequisite")
+	}
+	job := claimStage(e.t, e.store.DB(), "audio_vad", id)
+	if err := process.Complete(context.Background(), e.store.DB(), id, job.LeaseToken, "synthetic-vad", time.Now()); err != nil {
+		e.t.Fatal(err)
+	}
 }
 
 func (e *testEnv) syncState(providerID string) (state, transcription string) {
@@ -232,7 +246,7 @@ func TestIngestSkipsAudioJobsForSubWindowPCM(t *testing.T) {
 		t.Fatalf("pre-fix repro: %d audio jobs queued for a sub-millisecond PCM, want none", got)
 	}
 	asr := env.asrJobID(res.ConversationID)
-	if _, err := env.svc.RunASRJob(context.Background(), env.job(asr)); err != nil {
+	if err := env.runASR(claimStage(t, env.store.DB(), "asr", asr)); err != nil {
 		t.Fatalf("ASR after skipped audio: %v", err)
 	}
 }
@@ -312,7 +326,8 @@ func TestIngestReplayAfterCommittedASRDoesNotClobberSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.runIngest(env.job(res.JobID))
-	if _, err := env.svc.RunASRJob(context.Background(), env.job(env.asrJobID(res.ConversationID))); err != nil {
+	env.completeVAD()
+	if err := env.runASR(claimStage(t, env.store.DB(), "asr", env.asrJobID(res.ConversationID))); err != nil {
 		t.Fatalf("asr: %v", err)
 	}
 	providerID := "import:" + sha256Hex(wavBytes(pcm))[:32]
@@ -362,7 +377,8 @@ func TestIngestReplayWithForgottenSourceReturnsBarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.runIngest(env.job(res.JobID))
-	if _, err := env.svc.RunASRJob(context.Background(), env.job(env.asrJobID(res.ConversationID))); err != nil {
+	env.completeVAD()
+	if err := env.runASR(claimStage(t, env.store.DB(), "asr", env.asrJobID(res.ConversationID))); err != nil {
 		t.Fatalf("asr: %v", err)
 	}
 	if _, err := env.store.DB().Exec(`INSERT INTO forget_tombstones(id,scope,recording_id,requested_id,locator_key,expected_state_hash,redaction_done,status,created_at)
@@ -395,7 +411,7 @@ func TestIngestAudioPlansFollowEffectiveClaimers(t *testing.T) {
 	db := store.DB()
 	// The worker's wiring: its own verified stages united with live heartbeats.
 	gate := func(ctx context.Context) (map[string]bool, error) {
-		beats, err := process.ReadHeartbeats(ctx, db, time.Now(), 30*time.Second)
+		beats, err := workerstatus.ReadHeartbeats(ctx, db, time.Now(), 30*time.Second)
 		if err != nil {
 			return nil, err
 		}
@@ -410,7 +426,7 @@ func TestIngestAudioPlansFollowEffectiveClaimers(t *testing.T) {
 	cfg := Config{
 		Store: store, DB: db, AudioDir: audioDir,
 		Decoder:       fixedPCMDecoder{probe: AudioInfo{DurationMS: 1000, Format: "wav", SampleRate: 16000, Channels: 1}, pcm: patternPCM(16000)},
-		Transcription: cloudsync.FixtureTranscriber{},
+		Transcription: asrprovider.FixtureTranscriber{},
 		ASRProvider:   "fixture", TranscriptRevision: DefaultTranscriptRevision,
 		Audio: syntheticIngestAudioConfig(t, t.TempDir()), AudioStages: gate,
 	}
@@ -457,7 +473,7 @@ func TestIngestAudioPlansSurviveSingleConnectionHeartbeatRead(t *testing.T) {
 	t.Cleanup(func() { store.Close() })
 	db := store.DB()
 	gate := func(ctx context.Context) (map[string]bool, error) {
-		beats, err := process.ReadHeartbeats(ctx, db, time.Now(), 30*time.Second)
+		beats, err := workerstatus.ReadHeartbeats(ctx, db, time.Now(), 30*time.Second)
 		if err != nil {
 			return nil, err
 		}
@@ -472,7 +488,7 @@ func TestIngestAudioPlansSurviveSingleConnectionHeartbeatRead(t *testing.T) {
 	cfg := Config{
 		Store: store, DB: db, AudioDir: audioDir,
 		Decoder:       fixedPCMDecoder{probe: AudioInfo{DurationMS: 1000, Format: "wav", SampleRate: 16000, Channels: 1}, pcm: patternPCM(16000)},
-		Transcription: cloudsync.FixtureTranscriber{},
+		Transcription: asrprovider.FixtureTranscriber{},
 		ASRProvider:   "fixture", TranscriptRevision: DefaultTranscriptRevision,
 		Audio: syntheticIngestAudioConfig(t, t.TempDir()),
 	}
@@ -589,5 +605,5 @@ func TestIngestNilAudioGateKeepsExistingRules(t *testing.T) {
 
 func writeWorkerHeartbeat(t *testing.T, db *sql.DB, workerID string, stages []string, now time.Time) error {
 	t.Helper()
-	return process.WriteHeartbeat(context.Background(), db, process.Heartbeat{WorkerID: workerID, Stages: stages}, now)
+	return workerstatus.WriteHeartbeat(context.Background(), db, workerstatus.Heartbeat{WorkerID: workerID, Stages: stages}, now)
 }

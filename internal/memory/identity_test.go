@@ -58,9 +58,6 @@ func TestRetrievalResolvesConfirmedSpeakerIdentity(t *testing.T) {
 	}
 	v2 := sampleResult("seg-a", "rev-2", 0)
 	v2.Source.SupersedesRevision = "rev-1"
-	if _, err := s.IngestTranscript(ctx, v2); err != nil {
-		t.Fatal(err)
-	}
 
 	recordingID := first.RecordingID
 	v1TurnID := stableKey("turn", recordingID, "seg-a/rev-1/utt-1")
@@ -72,6 +69,9 @@ func TestRetrievalResolvesConfirmedSpeakerIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := s.ConfirmSpeakerBinding(ctx, v1Binding.ID, "person:alice", "reviewer-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestTranscript(ctx, v2); err != nil {
 		t.Fatal(err)
 	}
 	v2Binding, err := s.ProposeSpeakerBinding(ctx, recordingID, label, "rev-2", []string{v2TurnID}, "model-x")
@@ -275,9 +275,6 @@ func TestSearchHitsCarryConfirmedSpeakerIdentity(t *testing.T) {
 		GlobalStartMS: &unboundStart, GlobalEndMS: &unboundEnd,
 		SpeakerScopedID: &unbound,
 	})
-	if _, err := s.IngestTranscript(ctx, v2); err != nil {
-		t.Fatal(err)
-	}
 
 	recordingID := first.RecordingID
 	v1TurnID := stableKey("turn", recordingID, "seg-a/rev-1/utt-1")
@@ -290,6 +287,9 @@ func TestSearchHitsCarryConfirmedSpeakerIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := s.ConfirmSpeakerBinding(ctx, v1Binding.ID, "person:alice", "reviewer-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestTranscript(ctx, v2); err != nil {
 		t.Fatal(err)
 	}
 	v2Binding, err := s.ProposeSpeakerBinding(ctx, recordingID, label, "rev-2", []string{v2TurnID}, "model-x")

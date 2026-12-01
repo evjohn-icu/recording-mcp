@@ -11,7 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"recordingmcp/internal/jobproto"
+	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
+	"recordingmcp/internal/workerstatus"
 )
 
 // Store owns the durable audio-analysis state: runs, events, speaker
@@ -113,7 +116,7 @@ func (s *Store) EnqueueTx(ctx context.Context, tx *sql.Tx, in EnqueueInput) (Enq
 	}
 	payload := string(payloadBytes)
 	idempotency := "audio|" + in.RecordingID + "|" + in.Capability + "|" + in.Generation
-	stage := "audio_" + in.Capability
+	stage := jobproto.StageAudioPrefix + in.Capability
 
 	now := s.now()
 	var existingPayload string
@@ -196,6 +199,15 @@ func (s *Store) EnqueueTx(ctx context.Context, tx *sql.Tx, in EnqueueInput) (Enq
 		 ON CONFLICT(recording_id,capability) DO UPDATE SET desired_job_id=excluded.desired_job_id, current_run_id=NULL`,
 		req.RecordingID, req.Capability, jobID); err != nil {
 		return EnqueueOutput{}, err
+	}
+	// Enqueueing a new diarization generation clears the speaker projection
+	// immediately: the previous run is invalidated above, so from this moment
+	// no read shows the old labels or any identity bound to them, whatever the
+	// queued/running/failed outcome of the new generation turns out to be.
+	if in.Capability == CapabilityDiarization {
+		if err := memory.RefreshSpeakerTurnMapTx(ctx, tx, req.RecordingID); err != nil {
+			return EnqueueOutput{}, err
+		}
 	}
 	return EnqueueOutput{JobID: jobID, RunID: req.RunID, Inserted: true}, nil
 }
@@ -380,6 +392,15 @@ func (s *Store) Commit(ctx context.Context, in CommitInput) (string, error) {
 		`UPDATE audio_analysis_heads SET current_run_id=? WHERE recording_id=? AND capability=? AND desired_job_id=?`,
 		currentRun, view.recordingID, view.capability, in.JobID); err != nil {
 		return "", err
+	}
+	// A committed diarization run publishes its conservative speaker projection
+	// in the same transaction: the run, its head and the labels appear
+	// atomically. A failed run leaves the projection empty (the enqueue of this
+	// generation already cleared it).
+	if view.capability == CapabilityDiarization && in.Result.Status == StatusSucceeded {
+		if err := memory.RefreshSpeakerTurnMapTx(ctx, tx, view.recordingID); err != nil {
+			return "", err
+		}
 	}
 	if err := process.CompleteTx(ctx, tx, in.JobID, in.LeaseToken, "audio:"+view.runID, now); err != nil {
 		if errors.Is(err, process.ErrLeaseLost) {
@@ -716,7 +737,7 @@ func (s *Store) FailUnclaimed(ctx context.Context, stage, code string, now time.
 	if len(jobIDs) == 0 {
 		return tx.Commit()
 	}
-	if live, err := stageHasLiveClaimer(ctx, tx, stage, nowMS); err != nil {
+	if live, err := workerstatus.StageHasLiveClaimer(ctx, tx, stage, nowMS); err != nil {
 		return err
 	} else if live {
 		return tx.Commit()
@@ -740,34 +761,6 @@ func (s *Store) FailUnclaimed(ctx context.Context, stage, code string, now time.
 		}
 	}
 	return tx.Commit()
-}
-
-// stageHasLiveClaimer reports whether some live worker — heartbeat at most 30
-// seconds old, inclusive — still claims stage. The check runs inside the
-// caller's update transaction so the decision and the writes are one snapshot.
-func stageHasLiveClaimer(ctx context.Context, tx *sql.Tx, stage string, nowMS int64) (bool, error) {
-	rows, err := tx.QueryContext(ctx,
-		`SELECT stages_json FROM worker_heartbeats WHERE last_seen_at >= ?`, nowMS-30000)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return false, err
-		}
-		var stages []string
-		if err := json.Unmarshal([]byte(raw), &stages); err != nil {
-			continue
-		}
-		for _, claimed := range stages {
-			if claimed == stage {
-				return true, nil
-			}
-		}
-	}
-	return false, rows.Err()
 }
 
 // idsForStage lists jobs of one stage that are claimable or whose lease already

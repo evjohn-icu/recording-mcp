@@ -7,9 +7,9 @@
 | 项 | 要求 |
 |---|---|
 | OS | Windows 11 + WSL2（本机验证）或 Linux |
-| GPU | NVIDIA，空闲显存 ≥ 6000 MiB（qwen）/ 4500 MiB（ark） |
+| GPU | NVIDIA；启动器要求空闲显存 qwen ≥ 6000 MiB、ark ≥ 4500 MiB；Whisper large-v3 FP16 ≥ 4800 MiB、large-v3 INT8/FP16 或 Turbo FP16 ≥ 3000 MiB、Turbo INT8/FP16 ≥ 2000 MiB |
 | 驱动 | 已验证 `610.88`，`nvidia-smi` 可用 |
-| Python | `.venv-asr/bin/python`，含 `torch 2.8.0+cu126`、`transformers 4.57.6` |
+| Python | ARK/Qwen 与 embedding 使用 `.venv-asr/bin/python`；Whisper 使用独立 `.venv-whisper/bin/python`，依赖见 [本地 ASR](local-asr.md) |
 | 模型 | `scripts/fetch-local-models.sh` 下载钉住快照（`scripts/model-revisions.json`） |
 | 二进制 | `make build`（16 个二进制）与 `make web`（`web/dist/index.html`） |
 | 媒体工具 | `ffmpeg` / `ffprobe` |
@@ -60,6 +60,10 @@ MEMORY_PROFILE_PASSWORD=... scripts/local-gpu-up.sh \
 # 五轮启停验收（全部成功才退出 0）
 scripts/local-gpu-up.sh --profile sprint3 --backend ark --cycles 5 --no-build
 
+# Whisper（--model 默认为 large-v3；Turbo 可选量化）
+scripts/local-gpu-up.sh --profile sprint3 --backend whisper --model large-v3 --check
+scripts/local-gpu-up.sh --profile sprint3 --backend whisper --model turbo --dtype int8_float16
+
 # 可选本地 embedding（CPU 为支持默认；GPU 需 --gpu-lock）
 scripts/local-gpu-up.sh --profile sprint3 --backend ark --with-embedding
 ```
@@ -85,6 +89,7 @@ ASR、embedding 与音频分析可以通过同一锁文件串行使用 GPU。Go 
 - CUDA 音频分析在整个适配器子进程生命周期内持锁。部署显式配置 `ASR_LOCK` 时，音频分析配置的 `gpu_lock` 需指向同一绝对路径。持锁后发现空闲显存小于 1024 MiB 时返回可重试的 `audio_gpu_busy`。
 - `--with-embedding` 同时向 worker/web 传 `--embed-input-type` / `--semantic-input-type`（本地 Qwen 服务的 query 指令开关）；该字段默认关闭，避免严格 OpenAI 兼容端点拒绝未知字段。
 - 启动器默认关闭音频分析。手动配置时，worker 和读取状态的 Web / MCP 进程需使用同一份配置。 [启用与显式入队](../processing.md#可选音频分析启用与显式入队)
+- `AUDIO_ANALYSIS_CONFIG=/absolute/path/audio-analysis.json` 由 `local-start.sh` 同时传给 Web 与 worker；用于配置 Community-1 及读取说话人分析结果。Whisper 的 `ASR_DTYPE`、`ASR_LANGUAGE` 同样透传。
 
 锁的串行性由 `internal/gpulock` 测试（跨进程争用、同一锁路径跨 profile、取消）与 `internal/cloudsync/gpu_lock_test.go::TestGPUFileLockSerializesLocalASR` 验证（trace 必须是 start/end/start/end）。
 

@@ -11,10 +11,15 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 )
 
 // maxResponseBytes bounds how much of a decision-service response is read.
 const maxResponseBytes = 4 << 20
+
+const defaultSystemOneTimeout = 45 * time.Second
+
+var defaultSystemOneHTTPClient = &http.Client{Timeout: defaultSystemOneTimeout}
 
 // SystemOneClient talks to a local Decision 2.0-style service that exposes the
 // model card's system_one interface. It is not a chat-completions endpoint.
@@ -109,32 +114,44 @@ func (c *SystemOneClient) Evaluate(ctx context.Context, state string, questions 
 	if err != nil {
 		return Result{}, fmt.Errorf("decision: encode request: %w", err)
 	}
+	client := c.HTTPClient
+	if client == nil {
+		client = defaultSystemOneHTTPClient
+	}
+	timeout := client.Timeout
+	if timeout <= 0 {
+		timeout = defaultSystemOneTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return Result{}, fmt.Errorf("decision: build request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client := c.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
-	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return Result{}, fmt.Errorf("decision: request: %w", err)
+		if ctx.Err() != nil {
+			return Result{}, fmt.Errorf("decision: request: %w", ctx.Err())
+		}
+		return Result{}, errors.New("decision: request failed")
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return Result{}, fmt.Errorf("decision: read response: %w", err)
+		if ctx.Err() != nil {
+			return Result{}, fmt.Errorf("decision: read response: status=%d bytes_read=%d: %w", resp.StatusCode, len(data), ctx.Err())
+		}
+		return Result{}, fmt.Errorf("decision: read response failed: status=%d bytes_read=%d", resp.StatusCode, len(data))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Result{}, fmt.Errorf("decision: service returned %s: %s", resp.Status, strings.TrimSpace(string(data)))
+		return Result{}, fmt.Errorf("decision: service failure: status=%d bytes_read=%d", resp.StatusCode, len(data))
 	}
 
 	var out systemOneResponse
 	if err := json.Unmarshal(data, &out); err != nil {
-		return Result{}, fmt.Errorf("decision: decode response: %w", err)
+		return Result{}, fmt.Errorf("decision: decode response failed: status=%d bytes_read=%d", resp.StatusCode, len(data))
 	}
 	if len(out.Answers) == 0 {
 		// Accept a bare {question_id: answer} body as well.
@@ -157,7 +174,7 @@ func (c *SystemOneClient) Evaluate(ctx context.Context, state string, questions 
 	}
 	issues = append(issues, validateAnswers(questions, answers)...)
 	if err := newValidationError(issues); err != nil {
-		return Result{}, err
+		return Result{}, fmt.Errorf("%w (status=%d bytes_read=%d)", err, resp.StatusCode, len(data))
 	}
 
 	model := out.Model
@@ -185,7 +202,7 @@ func normalizeAnswer(q Question, raw rawAnswer) (Answer, []string) {
 		a.Confidence = *raw.Confidence
 	}
 	if raw.Type != "" && raw.Type != q.Type {
-		issues = append(issues, fmt.Sprintf("question %q: service type %q does not match question type %q", q.ID, raw.Type, q.Type))
+		issues = append(issues, fmt.Sprintf("question %q: service type does not match question type %q", q.ID, q.Type))
 	}
 	switch q.Type {
 	case TypeChoice:
@@ -235,7 +252,7 @@ func decodeProbMap(raw json.RawMessage) (map[string]float64, error) {
 	}
 	var dist map[string]float64
 	if err := json.Unmarshal(raw, &dist); err != nil {
-		return nil, fmt.Errorf("probabilities: %w", err)
+		return nil, errors.New("probabilities: expected a map of numbers")
 	}
 	return dist, nil
 }

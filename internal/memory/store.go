@@ -430,7 +430,7 @@ func (s *Store) Query(ctx context.Context, q Query) (Page, error) {
 		convo = q.ConversationID
 	}
 	items := []Item{}
-	turnSQL := `SELECT t.id,t.conversation_id,t.recording_id,t.content,t.speaker_scoped_id,t.global_start_ms,t.global_end_ms,t.source_sha256,t.original_turn_id,t.transcript_version,c.title FROM turns t JOIN conversations c ON c.id=t.conversation_id WHERE (?='' OR t.conversation_id=?) AND (?='' OR t.recording_id=?) AND (?='' OR t.speaker_scoped_id=?) AND (?='' OR EXISTS(SELECT 1 FROM turn_topics z WHERE z.turn_id=t.id AND z.topic_id=?))`
+	turnSQL := `SELECT t.id,t.conversation_id,t.recording_id,t.content,` + effectiveSpeakerExpr("t") + `,t.global_start_ms,t.global_end_ms,t.source_sha256,t.original_turn_id,t.transcript_version,c.title FROM turns t` + speakerTurnMapJoin("t") + ` JOIN conversations c ON c.id=t.conversation_id WHERE (?='' OR t.conversation_id=?) AND (?='' OR t.recording_id=?) AND (?='' OR t.speaker_scoped_id=? OR stm.speaker_scoped_id=?) AND (?='' OR EXISTS(SELECT 1 FROM turn_topics z WHERE z.turn_id=t.id AND z.topic_id=?))`
 	if !q.IncludeStale {
 		turnSQL += ` AND ` + CurrentTurnPredicate("t")
 	}
@@ -438,7 +438,7 @@ func (s *Store) Query(ctx context.Context, q Query) (Page, error) {
 		turnSQL += ` AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient')`
 	}
 	turnSQL += ` ORDER BY CASE WHEN t.global_start_ms IS NULL THEN 1 ELSE 0 END,t.global_start_ms,t.id`
-	rows, err := s.db.QueryContext(ctx, turnSQL, convo, convo, q.RecordingID, q.RecordingID, q.SpeakerScopedID, q.SpeakerScopedID, q.TopicID, q.TopicID)
+	rows, err := s.db.QueryContext(ctx, turnSQL, convo, convo, q.RecordingID, q.RecordingID, q.SpeakerScopedID, q.SpeakerScopedID, q.SpeakerScopedID, q.TopicID, q.TopicID)
 	if err != nil {
 		return Page{}, err
 	}
@@ -479,11 +479,20 @@ func (s *Store) Query(ctx context.Context, q Query) (Page, error) {
 		return Page{}, err
 	}
 	for i := range turnItems {
-		turnItems[i].TopicIDs, _ = s.turnTopics(ctx, turnItems[i].ID)
-		turnItems[i].Stale, _ = s.turnStale(ctx, turnItems[i].ID)
-		turnItems[i].DerivedFrom, _ = s.turnDerivedFrom(ctx, turnItems[i].ID)
+		it := &turnItems[i]
+		if it.TopicIDs, err = s.turnTopics(ctx, it.ID); err != nil {
+			return Page{}, fmt.Errorf("turn %s topics: %w", it.ID, err)
+		}
+		if it.Stale, err = s.turnStale(ctx, it.ID); err != nil {
+			return Page{}, fmt.Errorf("turn %s staleness: %w", it.ID, err)
+		}
+		if it.DerivedFrom, err = s.turnDerivedFrom(ctx, it.ID); err != nil {
+			return Page{}, fmt.Errorf("turn %s provenance: %w", it.ID, err)
+		}
 		if q.IncludeAmbient {
-			turnItems[i].Ambient, _ = s.turnAmbient(ctx, turnItems[i].ID)
+			if it.Ambient, err = s.turnAmbient(ctx, it.ID); err != nil {
+				return Page{}, fmt.Errorf("turn %s ambient: %w", it.ID, err)
+			}
 		}
 	}
 	if q.IncludeTurns {
@@ -493,7 +502,9 @@ func (s *Store) Query(ctx context.Context, q Query) (Page, error) {
 		items = append(items, turnItems...)
 	}
 	// Conversation and notes appear by default; turns only when explicitly requested.
-	noteSQL := `SELECT n.id,n.conversation_id,n.kind,n.summary,n.topic_ids_json,n.claim_mode,n.interpretation_note,n.annotation_version,c.title FROM notes n JOIN conversations c ON c.id=n.conversation_id WHERE (?='' OR n.conversation_id=?) AND (?='' OR EXISTS(SELECT 1 FROM json_each(n.topic_ids_json) WHERE value=?)) AND (?='' OR EXISTS(SELECT 1 FROM note_evidence e JOIN turns t ON t.id=e.turn_id WHERE e.note_id=n.id AND t.speaker_scoped_id=? AND t.recording_id=?)) AND (?='' OR EXISTS(SELECT 1 FROM note_evidence e JOIN turns t ON t.id=e.turn_id WHERE e.note_id=n.id AND t.recording_id=?))`
+	noteSQL := `SELECT n.id,n.conversation_id,n.kind,n.summary,n.topic_ids_json,n.claim_mode,n.interpretation_note,n.annotation_version,c.title FROM notes n JOIN conversations c ON c.id=n.conversation_id WHERE (?='' OR n.conversation_id=?) AND (?='' OR EXISTS(SELECT 1 FROM json_each(n.topic_ids_json) WHERE value=?))
+		AND (?='' OR EXISTS(SELECT 1 FROM note_evidence e JOIN turns t ON t.id=e.turn_id WHERE e.note_id=n.id AND ` + currentSpeakerMatch("t", "?") + ` AND t.recording_id=?))
+		AND (?='' OR EXISTS(SELECT 1 FROM note_evidence e JOIN turns t ON t.id=e.turn_id WHERE e.note_id=n.id AND t.recording_id=?))`
 	if !q.IncludeStale {
 		noteSQL += ` AND NOT ` + NoteStalePredicate("n")
 	}
@@ -504,7 +515,7 @@ func (s *Store) Query(ctx context.Context, q Query) (Page, error) {
 		noteSQL += ` AND NOT EXISTS(SELECT 1 FROM note_evidence ne JOIN turn_classes tc ON tc.turn_id=ne.turn_id WHERE ne.note_id=n.id AND ne.ordinal=0 AND tc.class='ambient')`
 	}
 	noteSQL += ` ORDER BY n.id`
-	nrows, err := s.db.QueryContext(ctx, noteSQL, convo, convo, q.TopicID, q.TopicID, q.SpeakerScopedID, q.SpeakerScopedID, q.RecordingID, q.RecordingID, q.RecordingID)
+	nrows, err := s.db.QueryContext(ctx, noteSQL, convo, convo, q.TopicID, q.TopicID, q.SpeakerScopedID, q.SpeakerScopedID, q.SpeakerScopedID, q.RecordingID, q.RecordingID, q.RecordingID)
 	if err != nil {
 		return Page{}, err
 	}
@@ -516,7 +527,10 @@ func (s *Store) Query(ctx context.Context, q Query) (Page, error) {
 			nrows.Close()
 			return Page{}, err
 		}
-		_ = json.Unmarshal([]byte(ids), &it.TopicIDs)
+		if err = json.Unmarshal([]byte(ids), &it.TopicIDs); err != nil {
+			nrows.Close()
+			return Page{}, fmt.Errorf("note %s topic_ids_json: %w", it.ID, err)
+		}
 		it.SpeakerEntityID = nil
 		if q.Query != "" && !literalMatch(it.Summary, q.Query) {
 			continue
@@ -529,12 +543,22 @@ func (s *Store) Query(ctx context.Context, q Query) (Page, error) {
 	}
 	nrows.Close()
 	for i := range noteItems {
-		noteItems[i].Stale, _ = s.noteStale(ctx, noteItems[i].ID)
-		noteItems[i].DerivedFrom, _ = s.noteDerivedFrom(ctx, noteItems[i].ID)
+		it := &noteItems[i]
+		if it.Stale, err = s.noteStale(ctx, it.ID); err != nil {
+			return Page{}, fmt.Errorf("note %s staleness: %w", it.ID, err)
+		}
+		if it.DerivedFrom, err = s.noteDerivedFrom(ctx, it.ID); err != nil {
+			return Page{}, fmt.Errorf("note %s provenance: %w", it.ID, err)
+		}
 		if q.IncludeAmbient {
-			ev, _ := s.noteEvidenceTurnIDs(ctx, noteItems[i].ID)
+			var ev []string
+			if ev, err = s.noteEvidenceTurnIDs(ctx, it.ID); err != nil {
+				return Page{}, fmt.Errorf("note %s evidence: %w", it.ID, err)
+			}
 			if len(ev) > 0 {
-				noteItems[i].Ambient, _ = s.turnAmbient(ctx, ev[0])
+				if it.Ambient, err = s.turnAmbient(ctx, ev[0]); err != nil {
+					return Page{}, fmt.Errorf("note %s ambient: %w", ev[0], err)
+				}
 			}
 		}
 	}
@@ -758,9 +782,9 @@ func (s *Store) GetItem(ctx context.Context, id string, includeStale bool) (Item
 	var it Item
 	var sp, record, content, source, version sql.NullString
 	var st, en sql.NullInt64
-	turnSQL := `SELECT id,conversation_id,recording_id,content,speaker_scoped_id,global_start_ms,global_end_ms,source_sha256,original_turn_id,transcript_version FROM turns WHERE id=?`
+	turnSQL := `SELECT t.id,t.conversation_id,t.recording_id,t.content,` + effectiveSpeakerExpr("t") + `,t.global_start_ms,t.global_end_ms,t.source_sha256,t.original_turn_id,t.transcript_version FROM turns t` + speakerTurnMapJoin("t") + ` WHERE t.id=?`
 	if !includeStale {
-		turnSQL += ` AND ` + CurrentTurnPredicate("turns")
+		turnSQL += ` AND ` + CurrentTurnPredicate("t")
 	}
 	err := s.db.QueryRowContext(ctx, turnSQL, id).Scan(&it.ID, &it.ConversationID, &record, &content, &sp, &st, &en, &source, &it.TurnID, &version)
 	if err == nil {
@@ -782,9 +806,15 @@ func (s *Store) GetItem(ctx context.Context, id string, includeStale bool) (Item
 			v := en.Int64
 			it.GlobalEndMS = &v
 		}
-		it.TopicIDs, _ = s.turnTopics(ctx, id)
-		it.Stale, _ = s.turnStale(ctx, id)
-		it.DerivedFrom, _ = s.turnDerivedFrom(ctx, id)
+		if it.TopicIDs, err = s.turnTopics(ctx, id); err != nil {
+			return ItemDetail{}, fmt.Errorf("turn %s topics: %w", id, err)
+		}
+		if it.Stale, err = s.turnStale(ctx, id); err != nil {
+			return ItemDetail{}, fmt.Errorf("turn %s staleness: %w", id, err)
+		}
+		if it.DerivedFrom, err = s.turnDerivedFrom(ctx, id); err != nil {
+			return ItemDetail{}, fmt.Errorf("turn %s provenance: %w", id, err)
+		}
 		resolved := []Item{it}
 		if err := s.resolveSpeakerIdentities(ctx, resolved); err != nil {
 			return ItemDetail{}, err
@@ -802,10 +832,16 @@ func (s *Store) GetItem(ctx context.Context, id string, includeStale bool) (Item
 	}
 	err = s.db.QueryRowContext(ctx, noteSQL, id).Scan(&it.ID, &it.ConversationID, &it.Kind, &it.Summary, &topics, &it.ClaimMode, &it.InterpretationNote, &it.AnnotationVersion)
 	if err == nil {
-		_ = json.Unmarshal([]byte(topics), &it.TopicIDs)
+		if err = json.Unmarshal([]byte(topics), &it.TopicIDs); err != nil {
+			return ItemDetail{}, fmt.Errorf("note %s topic_ids_json: %w", id, err)
+		}
 		it.SpeakerEntityID = nil
-		it.Stale, _ = s.noteStale(ctx, id)
-		it.DerivedFrom, _ = s.noteDerivedFrom(ctx, id)
+		if it.Stale, err = s.noteStale(ctx, id); err != nil {
+			return ItemDetail{}, fmt.Errorf("note %s staleness: %w", id, err)
+		}
+		if it.DerivedFrom, err = s.noteDerivedFrom(ctx, id); err != nil {
+			return ItemDetail{}, fmt.Errorf("note %s provenance: %w", id, err)
+		}
 		ev, er := s.noteEvidence(ctx, id)
 		if er != nil {
 			return ItemDetail{}, er

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { ApiError, getTranscriptSource, getTranscriptSegment, correctTranscript, getSpeakerBindings, proposeSpeaker, reviewSpeakerBinding } from '../api/client'
 import type { TranscriptSource, SpeakerBinding } from '../api/types'
 import { DiffView } from './DiffView'
+import { speakerLabel } from '../speaker'
 
 function message(error: unknown): string {
   return error instanceof ApiError ? error.message : '无法连接本地服务'
@@ -59,7 +60,7 @@ export function CorrectionPanel({ turnId, onChanged, onSuccess }: { turnId: stri
       {source && <>
         <p className="tab-note">当前修订：<code>{source.result.source.transcript_revision}</code>。提交完整片段修订。</p>
         {source.result.turns.map((item) => <label className="correction-field" key={item.id}>
-          <span>轮次 {item.original_index} · {item.speaker_scoped_id || '说话人未知'}</span>
+          <span>轮次 {item.original_index} · {speakerLabel(item.speaker_scoped_id)}</span>
           <textarea rows={3} value={texts[item.id] ?? ''} onChange={(event) => setTexts({ ...texts, [item.id]: event.target.value })} />
         </label>)}
         <button type="button" disabled={saving || loading || rebaseNeedsReview} onClick={() => void submit()}>{saving ? '提交中…' : '提交修订'}</button>
@@ -122,6 +123,7 @@ export function SpeakerReviewPanel({ recordingId, turnId, speakerId, onChanged }
   return <section className="review-panel">
     <button type="button" className="link-button" aria-expanded={open} onClick={() => setOpen(!open)}>说话人审核</button>
     {open && <div className="review-content">
+      <p>{speakerLabel(speakerId)} · 身份需人工确认；重新分段后需重新审核。</p>
       {loading && <p aria-busy="true">正在加载绑定…</p>}{error && <p role="alert" className="note-error">{error}</p>}
       {revision && <p>当前转写修订：<code>{revision}</code></p>}
       {bindings.map((binding) => <article className="speaker-binding" key={binding.id}>

@@ -43,6 +43,17 @@ class SettingsStore(context: Context) {
 
     fun deviceToken(): String? = prefs.getString(KEY_DEVICE_TOKEN, null)
 
+    @Synchronized
+    fun pairingTarget(): PairingTarget? {
+        val values = prefs.all
+        return PairingTarget.from(
+            values[KEY_SERVER_URL] as? String ?: DEFAULT_SERVER_URL,
+            values[KEY_DEVICE_ID] as? String,
+            values[KEY_DEVICE_TOKEN] as? String,
+            values[KEY_PAIRING_GENERATION] as? String,
+        )
+    }
+
     /** 块时长（秒），读取时同样钳制到 15..60。 */
     fun chunkSeconds(): Int = (prefs.getInt(KEY_CHUNK_SECONDS, DEFAULT_CHUNK_SECONDS)).coerceIn(MIN_CHUNK_SECONDS, MAX_CHUNK_SECONDS)
 
@@ -54,20 +65,25 @@ class SettingsStore(context: Context) {
 
     // ---- 写入 ----
 
+    @Synchronized
     fun setServerUrl(value: String) {
         prefs.edit().putString(KEY_SERVER_URL, value.trim()).apply()
     }
 
+    @Synchronized
     fun setPairedDevice(serverUrl: String, deviceId: String, deviceToken: String) {
         prefs.edit()
             .putString(KEY_SERVER_URL, serverUrl.trim())
             .putString(KEY_DEVICE_ID, deviceId)
             .putString(KEY_DEVICE_TOKEN, deviceToken)
+            .putString(KEY_PAIRING_GENERATION, java.util.UUID.randomUUID().toString())
             .apply()
     }
 
+    @Synchronized
     fun clearDeviceCredentials() {
-        prefs.edit().remove(KEY_DEVICE_ID).remove(KEY_DEVICE_TOKEN).apply()
+        prefs.edit().remove(KEY_DEVICE_ID).remove(KEY_DEVICE_TOKEN)
+            .putString(KEY_PAIRING_GENERATION, java.util.UUID.randomUUID().toString()).apply()
     }
 
     fun setChunkSeconds(seconds: Int) {
@@ -125,6 +141,7 @@ class SettingsStore(context: Context) {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_TOKEN = "device_token"
+        private const val KEY_PAIRING_GENERATION = "pairing_generation"
         private const val KEY_CHUNK_SECONDS = "chunk_seconds"
         private const val KEY_WIFI_ONLY = "wifi_only"
         private const val KEY_DELETE_AFTER_ACK = "delete_after_ack"

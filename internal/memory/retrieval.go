@@ -424,9 +424,9 @@ func (s *Store) evidenceContext(ctx context.Context, turnID string, radius, maxB
 	if currentOnly {
 		windowFilter = ` AND ` + CurrentTurnPredicate("turns")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,content,speaker_scoped_id,global_start_ms,global_end_ms,segment_index,`+turnStalePredicate("turns")+` AS stale
- FROM turns WHERE recording_id=?`+windowFilter+`
- ORDER BY (global_start_ms IS NULL),global_start_ms,segment_index,original_turn_id`, recordingID)
+	rows, err := s.db.QueryContext(ctx, `SELECT turns.id,turns.content,`+effectiveSpeakerExpr("turns")+`,turns.global_start_ms,turns.global_end_ms,turns.segment_index,`+turnStalePredicate("turns")+` AS stale
+ FROM turns`+speakerTurnMapJoin("turns")+` WHERE turns.recording_id=?`+windowFilter+`
+ ORDER BY (turns.global_start_ms IS NULL),turns.global_start_ms,turns.segment_index,turns.original_turn_id`, recordingID)
 	if err != nil {
 		return EvidenceContext{}, err
 	}
@@ -686,8 +686,8 @@ func (s *Store) searchNotes(ctx context.Context, q MemorySearch, lower string) (
 }
 
 func (s *Store) searchTurns(ctx context.Context, q MemorySearch, lower string) ([]SearchHit, error) {
-	turnSQL := `SELECT t.id,t.conversation_id,t.content,t.global_start_ms,r.recording_started_at,t.recording_id,t.speaker_scoped_id
- FROM turns t JOIN recordings r ON r.id=t.recording_id
+	turnSQL := `SELECT t.id,t.conversation_id,t.content,t.global_start_ms,r.recording_started_at,t.recording_id,` + effectiveSpeakerExpr("t") + `
+ FROM turns t` + speakerTurnMapJoin("t") + ` JOIN recordings r ON r.id=t.recording_id
  WHERE (?='' OR EXISTS(SELECT 1 FROM turn_topics tt WHERE tt.turn_id=t.id AND tt.topic_id=?))
  AND (?='' OR t.conversation_id=?)`
 	if !q.IncludeStale {
@@ -856,9 +856,9 @@ func (s *Store) GetCurrentTurns(ctx context.Context, turnIDs []string) ([]Curren
 		for i, id := range part {
 			args[i] = id
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.conversation_id,t.recording_id,t.content,t.speaker_scoped_id,t.global_start_ms,t.global_end_ms,
+		rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.conversation_id,t.recording_id,t.content,`+effectiveSpeakerExpr("t")+`,t.global_start_ms,t.global_end_ms,
  COALESCE((SELECT a.transcript_revision FROM attachment_turns at JOIN source_attachments a ON a.id=at.attachment_id WHERE at.turn_id=t.id AND a.active=1 ORDER BY a.segment_index LIMIT 1),'')
- FROM turns t WHERE t.id IN (`+placeholders+`) AND `+CurrentSpeechTurnPredicate("t"), args...)
+ FROM turns t`+speakerTurnMapJoin("t")+` WHERE t.id IN (`+placeholders+`) AND `+CurrentSpeechTurnPredicate("t"), args...)
 		if err != nil {
 			return nil, nil, err
 		}

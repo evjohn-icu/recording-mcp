@@ -1,3 +1,4 @@
+import { notifySessionExpired, resetSession, sessionGeneration } from '../session-state'
 import type {
   AnnotationHistoryResponse,
   AuthInfo,
@@ -27,6 +28,7 @@ import type {
 let csrfToken: string | null = null
 
 export function setCsrfToken(token: string | null): void {
+  if (token !== csrfToken) resetSession()
   csrfToken = token
 }
 
@@ -76,6 +78,7 @@ async function parseError(response: Response): Promise<ApiError> {
 }
 
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const generation = sessionGeneration()
   const method = (init.method || 'GET').toUpperCase()
   const headers = new Headers(init.headers)
   if (init.body !== undefined && init.body !== null && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
@@ -90,6 +93,10 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     headers,
     credentials: 'same-origin',
   })
+  if (response.status === 401 && csrfToken && generation === sessionGeneration()) {
+    setCsrfToken(null)
+    notifySessionExpired()
+  }
   if (!response.ok) {
     throw await parseError(response)
   }

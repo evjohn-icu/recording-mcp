@@ -1,6 +1,6 @@
 // Package ingest turns an uploaded audio file into queued transcription work
 // and runs the two worker stages that feed the existing memory ingestion path.
-// It deliberately reuses process.Spec for queueing, cloudsync.Transcriber for
+// It deliberately reuses process.Spec for queueing, asrprovider.Transcriber for
 // ASR and memory.Store.IngestTranscript for persistence: there is no second
 // queue and no second transcript writer.
 package ingest
@@ -9,10 +9,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"recordingmcp/internal/audioanalysis"
 	"time"
 
-	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/asrprovider"
+	"recordingmcp/internal/audioanalysis"
 	"recordingmcp/internal/memory"
 )
 
@@ -88,7 +88,7 @@ type Config struct {
 	AudioDir string
 	Decoder  Decoder
 	// Transcription is the ASR adapter; nil means uploads are rejected.
-	Transcription cloudsync.Transcriber
+	Transcription asrprovider.Transcriber
 
 	ASRProvider        string
 	ASRModel           string
@@ -99,7 +99,7 @@ type Config struct {
 	Audio *audioanalysis.Config
 	// AudioStages reports the stages some worker claims right now: the
 	// worker's own verified stages united with the stages live workers
-	// heartbeat (process.ReadHeartbeats with a 30s window). A capability
+	// heartbeat (workerstatus.ReadHeartbeats with a 30s window). A capability
 	// without a claimer is not queued even when its model is configured; a
 	// callback error fails the ingest attempt so the queue retries it. Nil
 	// keeps the legacy rule of queueing every configured capability, for

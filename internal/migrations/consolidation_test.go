@@ -20,7 +20,7 @@ func TestMigration26AppliesAndFences(t *testing.T) {
 	if err := Apply(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustVersion(t, t.Context(), db); got != 26 {
+	if got := mustVersion(t, t.Context(), db); got != len(migrations) {
 		t.Fatalf("version=%d", got)
 	}
 	if _, err := db.Exec(`INSERT INTO worker_heartbeats(worker_id,pid,stages_json,generator_enabled,last_seen_at,consolidate_enabled,consolidate_available) VALUES('test',1,'[]',0,1,1,1)`); err != nil {

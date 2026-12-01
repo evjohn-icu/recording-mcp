@@ -258,6 +258,22 @@ func Build() []File {
 			ExpectFields:   map[string]any{"state": "complete", "total_chunks": 3, "durable": true},
 			Notes:          "replay of the same body returns 200 without emitting a second recording.finished event",
 		})},
+		{"finish_bad_last_offset.json", marshal(map[string]any{
+			"name": "finish_bad_last_offset", "method": "POST",
+			"path":    fmt.Sprintf("/v1/recordings/%s/finish", VectorRecording),
+			"headers": deviceHeaders(), "body_ref": "pcm_1s_440hz",
+			"json_body": map[string]any{
+				"protocol_version": ProtocolVersion, "total_chunks": 2,
+				"total_samples": 2 * sine.SampleCount, "total_duration_ms": 2000,
+			},
+			"setup_chunks": []map[string]any{
+				{"seq": 0, "sample_offset": 0, "sample_count": sine.SampleCount},
+				{"seq": 1, "sample_offset": 999999, "sample_count": sine.SampleCount},
+			},
+			"expected_status": 409, "expected_error": "conflict_payload",
+			"expected_details": map[string]any{"bad_offset_sequences": []int{1}},
+			"notes":            "the final chunk must continue the offset chain; no recording.finished event is emitted and state stays recording",
+		})},
 		{"sync_page.json", marshal(map[string]any{
 			"name": "sync_page",
 			"request": map[string]any{

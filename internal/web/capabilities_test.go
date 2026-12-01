@@ -10,7 +10,7 @@ import (
 	"recordingmcp/internal/app"
 	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/ingest"
-	"recordingmcp/internal/process"
+	"recordingmcp/internal/workerstatus"
 )
 
 func TestCapabilitiesRequiresSessionAndReportsWorkerState(t *testing.T) {
@@ -40,7 +40,7 @@ func TestCapabilitiesRequiresSessionAndReportsWorkerState(t *testing.T) {
 
 	// With a matching live worker the capability flips to available.
 	env.server.svc.ASRProvider = "fixture"
-	if err := process.WriteHeartbeat(context.Background(), env.store.DB(), process.Heartbeat{
+	if err := workerstatus.WriteHeartbeat(context.Background(), env.store.DB(), workerstatus.Heartbeat{
 		WorkerID: "w-asr", PID: 1, Stages: []string{"asr", "consolidate"}, ASRProvider: "fixture", ASRAvailable: true, EmbedProvider: "hash",
 		ConsolidateEnabled: true, ConsolidateAvailable: true,
 	}, time.Now()); err != nil {

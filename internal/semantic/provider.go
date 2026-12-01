@@ -96,6 +96,27 @@ type Provider interface {
 	Embed(ctx context.Context, texts []string) ([]Vector, error)
 }
 
+// ProviderSupportsModelRecall reports whether recall uses model embeddings.
+// The offline hash provider scores shared token features instead.
+func ProviderSupportsModelRecall(p Provider) bool {
+	return p != nil && p.ID() != (HashProvider{}).ID()
+}
+
+// SupportsModelRecall reports the capability of the configured retrieval backend.
+func SupportsModelRecall(r SemanticRetriever) bool {
+	switch r := r.(type) {
+	case nil:
+		return false
+	case *SQLiteRetriever:
+		return r != nil && ProviderSupportsModelRecall(r.Provider)
+	case *HNSWRetriever:
+		return r != nil && ProviderSupportsModelRecall(r.Provider)
+	default:
+		// Injected retrievers expose their provider identity through Describe.
+		return !strings.HasPrefix(r.Describe(), (HashProvider{}).ID()+"/")
+	}
+}
+
 // EmbedRole distinguishes how a text is embedded. Retrieval models such as
 // Qwen3-Embedding are trained with a query instruction; indexing the same text
 // as a document must not get that prefix.

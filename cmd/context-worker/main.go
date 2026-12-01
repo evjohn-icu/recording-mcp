@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -22,12 +23,13 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/audioanalysis"
-	"recordingmcp/internal/cloudsync"
 	"recordingmcp/internal/consolidate"
 	"recordingmcp/internal/decision"
 	"recordingmcp/internal/generate"
 	"recordingmcp/internal/ingest"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/migrations"
 	"recordingmcp/internal/pipeline"
@@ -35,6 +37,7 @@ import (
 	"recordingmcp/internal/profile"
 	"recordingmcp/internal/semantic"
 	"recordingmcp/internal/worker"
+	"recordingmcp/internal/workerstatus"
 )
 
 func main() {
@@ -48,7 +51,7 @@ func run() error {
 	dbPath := flag.String("db", "", "path to the SQLite database (required)")
 	profileCLI := profile.RegisterCLI(flag.CommandLine)
 	workerID := flag.String("worker-id", defaultWorkerID(), "worker identity recorded on claims")
-	stages := flag.String("stages", "ingest,asr,extract,publish,curate,embed,consolidate", "comma-separated stage names to claim")
+	stages := flag.String("stages", strings.Join([]string{jobproto.StageIngest, jobproto.StageASR, jobproto.StageExtract, jobproto.StagePublish, jobproto.StageCurate, jobproto.StageEmbed, jobproto.StageConsolidate}, ","), "comma-separated stage names to claim")
 	worldlineEventsDB := flag.String("worldline-events-db", "", "explicit event-plane path required for worldline jobs using a legacy database")
 	worldlineDecisionURL := flag.String("worldline-decision-url", "", "loopback JEV endpoint used for Worldline private-source relation analysis")
 	worldlineDecisionModel := flag.String("worldline-decision-model", "jev-style-2b-v2", "JEV model for Worldline relation analysis")
@@ -82,20 +85,20 @@ func run() error {
 	embedModel := flag.String("embed-model", "", "embedding model name used by the openai embed provider")
 	embedKeyEnv := flag.String("embed-key-env", "EMBED_API_KEY", "environment variable holding the embedding API key")
 	embedInputType := flag.Bool("embed-input-type", false, "send the non-standard input_type field (needed by the bundled Qwen embedding server)")
-	asrProvider := flag.String("asr-provider", "off", "ASR provider for the asr stage: off|fixture|doubao|ark|qwen|local")
+	asrProvider := flag.String("asr-provider", "off", "ASR provider for the asr stage: off|fixture|doubao|ark|qwen|whisper|local")
 	asrKeyEnv := flag.String("asr-key-env", "VOLC_API_KEY", "environment variable holding the doubao ASR API key")
 	asrEndpoint := flag.String("asr-endpoint", "", "doubao ASR endpoint override")
 	asrResourceID := flag.String("asr-resource-id", "", "doubao ASR resource id")
-	asrModel := flag.String("asr-model", "", "ASR model identifier; local backends default to Edge0/ARK-ASR-0.6B or Qwen/Qwen3-ASR-1.7B")
+	asrModel := flag.String("asr-model", "", "ASR model identifier; Whisper accepts large-v3 (default), turbo, a pinned repository or local directory")
 	asrRevision := flag.String("asr-revision", "", "Hugging Face revision for local ASR; empty pins the verified snapshot of the built-in model")
 	asrSegmentMS := flag.Int64("asr-segment-ms", 300000, "doubao window length in milliseconds")
 	asrOverlapMS := flag.Int64("asr-overlap-ms", 2000, "ASR window overlap in milliseconds")
 	asrConcurrency := flag.Int("asr-concurrency", 2, "maximum concurrent doubao recognition sessions")
 	fixtureWindowMS := flag.Int64("fixture-window-ms", 5000, "fixture transcriber window length in milliseconds")
-	asrBackend := flag.String("asr-backend", "ark", "local ASR model family when --asr-provider local: ark|qwen")
-	asrPython := flag.String("asr-python", "", "Python interpreter for local ASR; empty auto-detects ./.venv-asr/bin/python, then python3")
+	asrBackend := flag.String("asr-backend", "ark", "local ASR model family when --asr-provider local: ark|qwen|whisper")
+	asrPython := flag.String("asr-python", "", "Python interpreter for local ASR; prefers .venv-whisper for Whisper, .venv-asr for ARK/Qwen, then python3")
 	asrScript := flag.String("asr-script", "scripts/local-asr.py", "offline ASR runner script")
-	asrDtype := flag.String("asr-dtype", "float16", "local ASR compute dtype (float16 only)")
+	asrDtype := flag.String("asr-dtype", "float16", "local ASR compute dtype: float16; Whisper also accepts int8_float16")
 	asrDevice := flag.String("asr-device", "cuda:0", "local ASR device, e.g. cuda:0 or cpu")
 	asrLanguage := flag.String("asr-language", "", "optional local ASR language hint, e.g. Chinese")
 	asrWindowMS := flag.Int64("asr-window-ms", 30000, "local ASR window length in milliseconds")
@@ -195,7 +198,7 @@ func run() error {
 	if strings.TrimSpace(*audioDir) == "" {
 		*audioDir = filepath.Join(filepath.Dir(absDBPath), "synced-audio")
 	}
-	transcriber, selectErr := cloudsync.SelectTranscriber(cloudsync.TranscriberConfig{
+	transcriber, selectErr := asrprovider.SelectTranscriber(asrprovider.TranscriberConfig{
 		Provider: *asrProvider, KeyEnv: *asrKeyEnv, Endpoint: *asrEndpoint,
 		ResourceID: *asrResourceID, Model: *asrModel, Revision: *asrRevision,
 		SegmentMS: *asrSegmentMS, OverlapMS: *asrOverlapMS, Concurrency: *asrConcurrency,
@@ -208,7 +211,7 @@ func run() error {
 	})
 	// A broken local runtime must not stop the worker: other stages stay
 	// usable and RunASRJob reports asr_unavailable with an action.
-	localASR := cloudsync.IsLocalProvider(*asrProvider)
+	localASR := asrprovider.IsLocalProvider(*asrProvider)
 	asrInitError := ""
 	if selectErr != nil {
 		if localASR {
@@ -220,15 +223,18 @@ func run() error {
 		}
 	}
 	if transcriber != nil && localASR {
-		// Probe the interpreter the transcriber actually resolved; an empty
-		// --asr-python defaults to .venv-asr, not the system python3.
+		// Probe the backend and interpreter the transcriber actually resolved.
 		probePython := strings.TrimSpace(*asrPython)
+		probeBackend := *asrBackend
+		if local, ok := transcriber.(*asrprovider.LocalTranscriber); ok {
+			probeBackend = local.Backend
+		}
 		if probePython == "" {
-			if local, ok := transcriber.(*cloudsync.LocalTranscriber); ok {
+			if local, ok := transcriber.(*asrprovider.LocalTranscriber); ok {
 				probePython = local.Python
 			}
 		}
-		if probeErr := cloudsync.ProbeLocalCUDA(probePython, *asrDevice); probeErr != nil {
+		if probeErr := asrprovider.ProbeLocalCUDAForBackend(probePython, *asrDevice, probeBackend); probeErr != nil {
 			logger.Printf("context-worker: ASR unavailable: %v", probeErr)
 			asrInitError = "gpu_unavailable: " + probeErr.Error()
 			// Do not hand ASR jobs to a device this worker declares unusable;
@@ -250,7 +256,7 @@ func run() error {
 	jobStages := workerStages(*stages, profileSelected, explicitStages)
 	if !explicitStages {
 		for capability := range audioStages {
-			stage := "audio_" + capability
+			stage := jobproto.StageAudioPrefix + capability
 			if !containsStage(jobStages, stage) {
 				jobStages = append(jobStages, stage)
 			}
@@ -263,7 +269,7 @@ func run() error {
 	effectiveAudioStages := func(ctx context.Context) (map[string]bool, error) {
 		valid := map[string]bool{}
 		for _, stage := range jobStages {
-			if capability, isAudio := strings.CutPrefix(stage, "audio_"); isAudio {
+			if capability, isAudio := strings.CutPrefix(stage, jobproto.StageAudioPrefix); isAudio {
 				if _, wired := audioStages[capability]; wired {
 					valid[stage] = true
 				}
@@ -271,7 +277,7 @@ func run() error {
 			}
 			valid[stage] = true
 		}
-		beats, err := process.ReadHeartbeats(ctx, db, time.Now(), 30*time.Second)
+		beats, err := workerstatus.ReadHeartbeats(ctx, db, time.Now(), 30*time.Second)
 		if err != nil {
 			return nil, err
 		}
@@ -293,7 +299,14 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure importer: %w", err)
 	}
-	embedProviderImpl, err := buildEmbedProvider(*embedProvider, *embedDims, *embedEndpoint, *embedModel, *embedKeyEnv, *embedInputType)
+	embedKeyName := *embedKeyEnv
+	if strings.TrimSpace(os.Getenv(embedKeyName)) == "" {
+		embedKeyName = ""
+	}
+	embedProviderImpl, err := semantic.ProviderFromConfig(semantic.Config{
+		Provider: *embedProvider, Dims: *embedDims, Endpoint: *embedEndpoint,
+		Model: *embedModel, KeyEnv: embedKeyName, InputTypeField: *embedInputType,
+	})
 	if err != nil {
 		return err
 	}
@@ -325,7 +338,7 @@ func run() error {
 			logger.Printf("context-worker: consolidate scan: %v", err)
 		}
 	}
-	if containsStage(jobStages, "worldline") {
+	if containsStage(jobStages, jobproto.StageWorldline) {
 		scope, eventsPath, e := profileCLI.WorldlinePlane(*dbPath, *worldlineEventsDB)
 		if e != nil {
 			return e
@@ -338,7 +351,7 @@ func run() error {
 			}
 		}
 		var worldlineSemantic semantic.SemanticRetriever
-		if embedProviderImpl != nil && embedProviderImpl.ID() != "hash-ngram-v1" {
+		if semantic.ProviderSupportsModelRecall(embedProviderImpl) {
 			worldlineSemantic = &semantic.SQLiteRetriever{DB: db, Provider: embedProviderImpl}
 		}
 		inner = routeWorldlineJobs(inner, &WorldlineJobExecutor{Store: store, Scope: scope, EventsPath: eventsPath, Engine: worldlineEngine, Semantic: worldlineSemantic})
@@ -358,13 +371,13 @@ func run() error {
 	}
 	gpuName, vramTotal, vramFree := "", 0, 0
 	if localASR {
-		gpuName, vramTotal, vramFree = cloudsync.GPUInfo()
+		gpuName, vramTotal, vramFree = asrprovider.GPUInfo()
 	}
 	// ConsolidateEnabled reports the configured consolidation generator (non
 	// off); ConsolidateAvailable requires both that generator and the stage
 	// actually registered on this worker.
 	consolidateEnabled := consolidateGen != nil
-	heartbeat := process.Heartbeat{
+	heartbeat := workerstatus.Heartbeat{
 		WorkerID:             cfg.WorkerID,
 		PID:                  os.Getpid(),
 		Stages:               cfg.Stages,
@@ -381,11 +394,11 @@ func run() error {
 		ConsolidateEnabled:   consolidateEnabled,
 		ConsolidateAvailable: consolidateEnabled && containsStage(jobStages, "consolidate"),
 	}
-	if err := process.WriteHeartbeat(ctx, db, heartbeat, time.Now()); err != nil {
+	if err := workerstatus.WriteHeartbeat(ctx, db, heartbeat, time.Now()); err != nil {
 		return fmt.Errorf("write worker heartbeat: %w", err)
 	}
 	defer func() {
-		if err := process.RemoveHeartbeat(context.Background(), db, cfg.WorkerID); err != nil {
+		if err := workerstatus.RemoveHeartbeat(context.Background(), db, cfg.WorkerID); err != nil {
 			logger.Printf("remove worker heartbeat failed: %v", err)
 		}
 	}()
@@ -403,6 +416,11 @@ func run() error {
 		return nil
 	}
 	if addr := strings.TrimSpace(*healthAddr); addr != "" {
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("worker health listener: %w", err)
+		}
+		defer listener.Close()
 		healthServer := &http.Server{
 			Addr:              addr,
 			Handler:           workerHealthHandler(db, cfg.WorkerID),
@@ -415,7 +433,7 @@ func run() error {
 			_ = healthServer.Shutdown(shutdown)
 		}()
 		go func() {
-			if err := healthServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			if err := healthServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 				logger.Printf("worker health server failed: %v", err)
 			}
 		}()
@@ -432,7 +450,7 @@ func run() error {
 			case <-beatCtx.Done():
 				return
 			case now := <-ticker.C:
-				if err := process.WriteHeartbeat(beatCtx, db, heartbeat, now); err != nil {
+				if err := workerstatus.WriteHeartbeat(beatCtx, db, heartbeat, now); err != nil {
 					logger.Printf("worker heartbeat failed: %v", err)
 				}
 				runAudioRecovery(beatCtx, now)
@@ -474,38 +492,36 @@ func buildExecutor(name string, db *sql.DB, store *memory.Store, decisionURL, de
 			}
 		}
 		var curatorSemantic semantic.SemanticRetriever
-		if embedProvider != nil && embedProvider.ID() != "hash-ngram-v1" {
+		if semantic.ProviderSupportsModelRecall(embedProvider) {
 			curatorSemantic = &semantic.SQLiteRetriever{DB: db, Provider: embedProvider}
 		}
 		stageMap := map[string]worker.Executor{
-			"ingest": &ingestStage{svc: importer, stage: "ingest"},
-			"asr":    &ingestStage{svc: importer, stage: "asr"},
-			"extract": &pipeline.ExtractHandler{
+			jobproto.StageIngest: &ingestStage{svc: importer, stage: jobproto.StageIngest},
+			jobproto.StageASR:    &ingestStage{svc: importer, stage: jobproto.StageASR},
+			jobproto.StageExtract: &pipeline.ExtractHandler{
 				DB:               db,
 				Engine:           engine,
 				Endpoint:         decisionURL,
-				ProcessorVersion: "extract-v1",
+				ProcessorVersion: jobproto.ExtractProcessorVersion,
 				Generator:        gen,
 			},
-			"embed": &pipeline.EmbedHandler{
+			jobproto.StageEmbed: &pipeline.EmbedHandler{
 				DB:       db,
 				Provider: embedProvider,
 			},
-			"publish": &pipeline.PublishHandler{
-				DB:               db,
-				Store:            store,
-				ProcessorVersion: "publish-v1",
+			jobproto.StagePublish: &pipeline.PublishHandler{
+				DB:    db,
+				Store: store,
 			},
-			"curate": &pipeline.CurateHandler{
-				DB:               db,
-				DBPath:           dbPath,
-				Command:          curatorCommand,
-				Timeout:          curatorTimeout,
-				Model:            curatorModel,
-				ProcessorVersion: "curate-v1",
-				Semantic:         curatorSemantic,
+			jobproto.StageCurate: &pipeline.CurateHandler{
+				DB:       db,
+				DBPath:   dbPath,
+				Command:  curatorCommand,
+				Timeout:  curatorTimeout,
+				Model:    curatorModel,
+				Semantic: curatorSemantic,
 			},
-			"consolidate": &consolidate.Handler{
+			jobproto.StageConsolidate: &consolidate.Handler{
 				DB:        db,
 				Store:     store,
 				Generator: consolidateGen,
@@ -513,7 +529,7 @@ func buildExecutor(name string, db *sql.DB, store *memory.Store, decisionURL, de
 			},
 		}
 		for capability, stage := range audioStages {
-			stageMap["audio_"+capability] = stage
+			stageMap[jobproto.StageAudioPrefix+capability] = stage
 		}
 		_ = audioCfg
 		_ = audioCfgPath
@@ -654,43 +670,6 @@ func validateRealMode(executor, generator, consolidateGenerator string, allowSyn
 	return nil
 }
 
-// buildEmbedProvider selects the embedding provider named by --embed-provider.
-// hash is the offline default so indexing never needs the network; openai
-// requires a configured endpoint and model; off disables indexing (embed jobs
-// succeed as skipped and the status surface reports indexing disabled).
-func buildEmbedProvider(name string, dims int, endpoint, model, keyEnv string, inputType bool) (semantic.Provider, error) {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "", "hash":
-		return semantic.NewHashProvider(dims), nil
-	case "off":
-		return nil, nil
-	case "openai":
-		if strings.TrimSpace(endpoint) == "" {
-			return nil, fmt.Errorf("--embed-endpoint is required for the openai embed provider")
-		}
-		if strings.TrimSpace(model) == "" {
-			return nil, fmt.Errorf("--embed-model is required for the openai embed provider")
-		}
-		if dims <= 0 {
-			return nil, fmt.Errorf("--embed-dims must be positive for the openai embed provider")
-		}
-		apiKey := ""
-		if strings.TrimSpace(keyEnv) != "" {
-			apiKey = os.Getenv(keyEnv)
-		}
-		return &semantic.OpenAICompatProvider{
-			Endpoint:      endpoint,
-			APIKey:        apiKey,
-			ModelName:     model,
-			Dimensions:    dims,
-			HTTPClient:    &http.Client{Timeout: 60 * time.Second},
-			SendInputType: inputType,
-		}, nil
-	default:
-		return nil, fmt.Errorf("unknown embed provider %q (want hash, openai or off)", name)
-	}
-}
-
 // stageExecutor dispatches each claimed job to the executor registered for its
 // stage, so a single worker can serve both extract and publish jobs.
 type stageExecutor struct {
@@ -715,7 +694,7 @@ func (i *ingestStage) Execute(ctx context.Context, job process.Job) (string, err
 	if i.svc == nil {
 		return "", fmt.Errorf("context-worker: import service is not configured")
 	}
-	if i.stage == "ingest" {
+	if i.stage == jobproto.StageIngest {
 		return i.svc.RunIngestJob(ctx, job)
 	}
 	return i.svc.RunASRJob(ctx, job)
@@ -746,13 +725,13 @@ func containsStage(stages []string, want string) bool {
 // configured consolidation generator. With the generator off the worker never
 // scans, so off never enqueues auto-maintained consolidations.
 func consolidateAutoScanEnabled(consolidateGen consolidate.Generator, stages []string) bool {
-	return consolidateGen != nil && containsStage(stages, "consolidate")
+	return consolidateGen != nil && containsStage(stages, jobproto.StageConsolidate)
 }
 
 func workerStages(raw string, profileSelected, explicitStages bool) []string {
 	stages := parseStages(raw)
-	if profileSelected && !explicitStages && !containsStage(stages, "worldline") {
-		stages = append(stages, "worldline")
+	if profileSelected && !explicitStages && !containsStage(stages, jobproto.StageWorldline) {
+		stages = append(stages, jobproto.StageWorldline)
 	}
 	return stages
 }
@@ -770,9 +749,8 @@ func workerHealthHandler(db *sql.DB, workerID string) http.Handler {
 			fmt.Fprintf(w, `{"status":"degraded","database":"unavailable","worker":"%s"}`, workerID)
 			return
 		}
-		var stamp int64
-		err := db.QueryRowContext(ctx, `SELECT last_seen_at FROM worker_heartbeats WHERE worker_id=?`, workerID).Scan(&stamp)
-		if err != nil || time.Since(time.UnixMilli(stamp)) > 90*time.Second {
+		lastSeen, err := workerstatus.LastSeen(ctx, db, workerID)
+		if err != nil || time.Since(lastSeen) > 90*time.Second {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprintf(w, `{"status":"degraded","database":"ok","worker":"stale"}`)
 			return
@@ -806,9 +784,9 @@ func (l *loggingExecutor) Execute(ctx context.Context, job process.Job) (string,
 	l.logger.Printf("job=%s stage=%s attempt=%d/%d worker=%s start", job.ID, job.Stage, job.AttemptCount, job.MaxAttempts, job.WorkerID)
 	resultRef, err := l.inner.Execute(ctx, job)
 	if err != nil && !errors.Is(err, worker.ErrFinalized) {
-		l.logger.Printf("job=%s stage=%s failed: %v", job.ID, job.Stage, err)
+		l.logger.Printf("event=executor_returned job=%s stage=%s attempt=%d failed=true error_type=%T", job.ID, job.Stage, job.AttemptCount, err)
 		return resultRef, err
 	}
-	l.logger.Printf("job=%s stage=%s done result=%s", job.ID, job.Stage, resultRef)
+	l.logger.Printf("event=executor_returned job=%s stage=%s attempt=%d failed=false", job.ID, job.Stage, job.AttemptCount)
 	return resultRef, err
 }

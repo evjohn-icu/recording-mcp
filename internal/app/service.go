@@ -2,15 +2,19 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 
+	"recordingmcp/internal/asrinput"
 	"recordingmcp/internal/audioanalysis"
 	"recordingmcp/internal/consolidate"
 	"recordingmcp/internal/contextbrief"
 	"recordingmcp/internal/contextbuild"
 	"recordingmcp/internal/memory"
+	"recordingmcp/internal/memorylink"
 	"recordingmcp/internal/plane"
+	"recordingmcp/internal/projection"
 	"recordingmcp/internal/semantic"
 )
 
@@ -200,4 +204,75 @@ func (s *Service) BuildContext(ctx context.Context, req contextbuild.Request) (c
 // exactly the store's.
 func (s *Service) ApplyAnnotations(ctx context.Context, conversationID, expectedVersion string, a memory.Annotations) error {
 	return s.Store.ApplyAnnotations(ctx, conversationID, expectedVersion, a)
+}
+
+// Health checks the authoritative store without exposing its SQL handle.
+func (s *Service) Health(ctx context.Context) error {
+	return s.Store.Health(ctx)
+}
+
+func (s *Service) ConversationTitles(ctx context.Context, ids []string) (map[string]string, error) {
+	return s.Store.ConversationTitles(ctx, ids)
+}
+
+func (s *Service) ProfileRetirement(ctx context.Context) (string, bool, error) {
+	return s.Store.ProfileRetirement(ctx)
+}
+
+func (s *Service) ForgetStatus(ctx context.Context, id string) (memory.ForgetStatus, error) {
+	return s.Store.ForgetStatus(ctx, id)
+}
+
+func (s *Service) IngestTranscript(ctx context.Context, result asrinput.Result) (memory.IngestReport, error) {
+	return s.Store.IngestTranscript(ctx, result)
+}
+
+func (s *Service) ListMemoryLinks(ctx context.Context, filter memorylink.LinkFilter) ([]memorylink.MemoryLink, error) {
+	return memorylink.ListLinks(ctx, s.Store.DB(), filter)
+}
+
+func (s *Service) ReviewMemoryLink(ctx context.Context, id, action string) (memorylink.MemoryLink, error) {
+	return memorylink.ReviewLink(ctx, s.Store.DB(), id, action)
+}
+
+// CurrentContext narrows an explicit projection scope with the query's actual
+// recall before deriving current objects. Empty recall keeps the scope intact.
+func (s *Service) CurrentContext(ctx context.Context, query string, req projection.Request) (projection.Result, error) {
+	if strings.TrimSpace(query) == "" {
+		return projection.Build(ctx, s.Store, s.Store.DB(), req)
+	}
+	buildReq := contextbuild.Request{Purpose: "current_context", Query: query, MaxItems: 12, MaxBytes: 16000, TopicIDs: req.TopicIDs}
+	scopes := req.ConversationIDs
+	if len(scopes) == 0 {
+		scopes = []string{""}
+	}
+	var conversations, topics []string
+	hasHits := false
+	for _, scope := range scopes {
+		buildReq.ConversationID = scope
+		pkg, err := s.BuildContext(ctx, buildReq)
+		if err != nil {
+			return projection.Result{}, err
+		}
+		if len(pkg.Trace.Lexical.HitIDs)+len(pkg.Trace.Semantic.HitIDs) == 0 {
+			continue
+		}
+		hasHits = true
+		conversations = append(conversations, pkg.Coverage.Conversations...)
+		topics = append(topics, pkg.Coverage.TopicIDs...)
+	}
+	if !hasHits {
+		result, err := projection.Build(ctx, s.Store, s.Store.DB(), req)
+		if err != nil {
+			return projection.Result{}, err
+		}
+		result.Unresolved = append(result.Unresolved, projection.Unresolved{
+			Reason: "no_retrieval_hits",
+			Detail: fmt.Sprintf("neither the lexical nor the semantic branch recalled anything for query %q; the projection runs under the requested filters and reports why", query),
+		})
+		return result, nil
+	}
+	req.ConversationIDs = conversations
+	req.TopicIDs = topics
+	return projection.Build(ctx, s.Store, s.Store.DB(), req)
 }

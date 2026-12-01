@@ -1,4 +1,4 @@
-package cloudsync
+package asrprovider
 
 import (
 	"context"
@@ -43,13 +43,20 @@ const (
 	defaultARKRevision  = "45776b56d58cdfb2e2eb632f7e110f38684633e0"
 	defaultQwenModel    = "Qwen/Qwen3-ASR-1.7B"
 	defaultQwenRevision = "7278e1e70fe206f11671096ffdd38061171dd6e5"
+	// Whisper built-in aliases (docs/productization/local-asr.md); snapshots
+	// verified on the RTX 2070 bench (artifacts/whisper-2070-20261129) and
+	// pinned in scripts/model-revisions.json.
+	defaultWhisperLargeV3Model    = "Systran/faster-whisper-large-v3"
+	defaultWhisperLargeV3Revision = "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+	defaultWhisperTurboModel      = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+	defaultWhisperTurboRevision   = "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
 )
 
 // IsLocalProvider reports whether the provider runs model code on this host.
 // Only these may degrade at startup: a missing doubao key stays a hard error.
 func IsLocalProvider(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "ark", "qwen", "local":
+	case "ark", "qwen", "whisper", "local":
 		return true
 	}
 	return false
@@ -76,16 +83,28 @@ func SelectTranscriber(cfg TranscriberConfig) (Transcriber, error) {
 			APIKey: apiKey, Endpoint: cfg.Endpoint, ResourceID: cfg.ResourceID, ModelName: cfg.Model,
 			SegmentMS: cfg.SegmentMS, OverlapMS: cfg.OverlapMS, MaxConcurrent: cfg.Concurrency,
 		}, nil
-	case "ark", "qwen", "local":
+	case "ark", "qwen", "whisper", "local":
 		backend := name
 		if name == "local" {
 			backend = strings.ToLower(strings.TrimSpace(cfg.LocalBackend))
 		}
-		if backend != "ark" && backend != "qwen" {
-			return nil, fmt.Errorf("--asr-provider local requires --asr-backend ark or qwen, got %q", cfg.LocalBackend)
+		if backend != "ark" && backend != "qwen" && backend != "whisper" {
+			return nil, fmt.Errorf("--asr-provider local requires --asr-backend ark, qwen or whisper, got %q", cfg.LocalBackend)
 		}
 		model := strings.TrimSpace(cfg.Model)
-		if model == "" {
+		if backend == "whisper" {
+			// Built-in aliases large-v3 (default) and turbo resolve to the
+			// canonical pinned faster-whisper repositories; canonical ids and
+			// local directories pass through.
+			switch model {
+			case "":
+				model = defaultWhisperLargeV3Model
+			case "large-v3":
+				model = defaultWhisperLargeV3Model
+			case "turbo":
+				model = defaultWhisperTurboModel
+			}
+		} else if model == "" {
 			if backend == "ark" {
 				model = defaultARKModel
 			} else {
@@ -99,6 +118,10 @@ func SelectTranscriber(cfg TranscriberConfig) (Transcriber, error) {
 				revision = defaultARKRevision
 			case defaultQwenModel:
 				revision = defaultQwenRevision
+			case defaultWhisperLargeV3Model:
+				revision = defaultWhisperLargeV3Revision
+			case defaultWhisperTurboModel:
+				revision = defaultWhisperTurboRevision
 			}
 		}
 		if revision == "" {
@@ -110,7 +133,13 @@ func SelectTranscriber(cfg TranscriberConfig) (Transcriber, error) {
 		if dtype == "" {
 			dtype = "float16"
 		}
-		if dtype != "float16" {
+		if backend == "whisper" {
+			// CTranslate2 int8_float16 halves large-v3 VRAM; the torch
+			// backends stay float16-only (RTX 2070 has no native bf16).
+			if dtype != "float16" && dtype != "int8_float16" {
+				return nil, fmt.Errorf("--asr-dtype %q is unsupported; whisper runs float16 or int8_float16", dtype)
+			}
+		} else if dtype != "float16" {
 			return nil, fmt.Errorf("--asr-dtype %q is unsupported; local ASR runs float16 only", dtype)
 		}
 		windowMS := cfg.WindowMS
@@ -122,7 +151,11 @@ func SelectTranscriber(cfg TranscriberConfig) (Transcriber, error) {
 		}
 		python := strings.TrimSpace(cfg.Python)
 		if python == "" {
-			python = defaultLocalPython()
+			if backend == "whisper" {
+				python = defaultWhisperPython()
+			} else {
+				python = defaultLocalPython()
+			}
 		}
 		script := strings.TrimSpace(cfg.Script)
 		if script == "" {
@@ -141,7 +174,7 @@ func SelectTranscriber(cfg TranscriberConfig) (Transcriber, error) {
 			LockPath: cfg.LockPath, LockTimeout: cfg.LockTimeout,
 		}, nil
 	default:
-		return nil, fmt.Errorf("unknown --asr-provider %q (want off, fixture, doubao, ark, qwen or local)", cfg.Provider)
+		return nil, fmt.Errorf("unknown --asr-provider %q (want off, fixture, doubao, ark, qwen, whisper or local)", cfg.Provider)
 	}
 }
 
@@ -159,13 +192,37 @@ func defaultLocalPython() string {
 	return "python3"
 }
 
+// defaultWhisperPython prefers the dedicated whisper venv. faster-whisper and
+// the torch-based ARK/Qwen stack must never share an interpreter, so a missing
+// .venv-whisper falls back to the system python3 (the startup probe reports
+// the real missing modules) instead of silently reusing .venv-asr, whose
+// dependencies do not match.
+func defaultWhisperPython() string {
+	for _, candidate := range []string{
+		filepath.Join(".venv-whisper", "bin", "python"),
+		filepath.Join(".venv-whisper", "bin", "python3"),
+	} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return "python3"
+}
+
 func probeLocalPython(python, script, backend string) error {
 	if info, err := os.Stat(script); err != nil || info.IsDir() {
 		return fmt.Errorf("local ASR runner %q not found; run from the repository root or pass --asr-script", script)
 	}
-	modules := []string{"torch", "transformers", "numpy"}
-	if backend == "qwen" {
-		modules = append(modules, "qwen_asr")
+	// Probe the modules the backend actually imports: whisper runs on
+	// faster-whisper/CTranslate2 without torch, ark/qwen on torch.
+	var modules []string
+	switch backend {
+	case "whisper":
+		modules = []string{"faster_whisper", "ctranslate2", "numpy"}
+	case "qwen":
+		modules = []string{"torch", "transformers", "numpy", "qwen_asr"}
+	default:
+		modules = []string{"torch", "transformers", "numpy"}
 	}
 	quoted := make([]string, len(modules))
 	for i, module := range modules {
@@ -183,7 +240,11 @@ func probeLocalPython(python, script, backend string) error {
 		if detail == "" {
 			detail = "interpreter did not start"
 		}
-		return fmt.Errorf("local ASR python %q cannot run the %s backend (missing modules: %s); create .venv-asr per docs/productization/local-asr.md: %w", python, backend, detail, err)
+		venv := ".venv-asr"
+		if backend == "whisper" {
+			venv = ".venv-whisper"
+		}
+		return fmt.Errorf("local ASR python %q cannot run the %s backend (missing modules: %s); create %s per docs/productization/local-asr.md: %w", python, backend, detail, venv, err)
 	}
 	return nil
 }

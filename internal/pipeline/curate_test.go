@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/memory"
+	"recordingmcp/internal/memorylink"
 	"recordingmcp/internal/migrations"
 	"recordingmcp/internal/process"
 	"recordingmcp/internal/worker"
@@ -81,7 +82,7 @@ func claimCurateJob(t *testing.T, db *sql.DB, conversationID, version, key strin
 // and returns the published annotation version.
 func publishOne(t *testing.T, db *sql.DB, store *memory.Store, conversationID, runID string) string {
 	t.Helper()
-	ref, err := (&PublishHandler{DB: db, Store: store, ProcessorVersion: "publish-v1"}).
+	ref, err := (&PublishHandler{DB: db, Store: store}).
 		Execute(context.Background(), claimPublishJob(t, db, conversationID, runID))
 	if err != nil {
 		t.Fatalf("publish %s: %v", conversationID, err)
@@ -129,7 +130,7 @@ func TestPublishEnqueuesCurate(t *testing.T) {
 	seedTwoTurns(t, db, "conv:1")
 	insertValidated(t, db, "conv:1", "run-1")
 
-	ref, err := (&PublishHandler{DB: db, Store: store, ProcessorVersion: "publish-v1"}).
+	ref, err := (&PublishHandler{DB: db, Store: store}).
 		Execute(ctx, claimPublishJob(t, db, "conv:1", "run-1"))
 	if err != nil {
 		t.Fatalf("publish: %v", err)
@@ -148,7 +149,7 @@ func TestPublishEnqueuesCurate(t *testing.T) {
 
 	// Replaying the same publish must not queue a second curation, and a
 	// conversation without validated candidates publishes nothing at all.
-	if _, err := (&PublishHandler{DB: db, Store: store, ProcessorVersion: "publish-v1"}).
+	if _, err := (&PublishHandler{DB: db, Store: store}).
 		Execute(ctx, claimPublishJob(t, db, "conv:1", "run-1-replay")); err != nil {
 		t.Fatalf("replay publish: %v", err)
 	}
@@ -156,7 +157,7 @@ func TestPublishEnqueuesCurate(t *testing.T) {
 		t.Errorf("replay queued %d curate jobs, want 1: %+v", len(jobs), jobs)
 	}
 	// A conversation without validated candidates publishes nothing at all.
-	noop, err := (&PublishHandler{DB: db, Store: store, ProcessorVersion: "publish-v1"}).
+	noop, err := (&PublishHandler{DB: db, Store: store}).
 		Execute(ctx, claimPublishJob(t, db, "conv:2", "run-2"))
 	if err != nil || noop != "publish:noop" {
 		t.Fatalf("empty publish = %q, %v; want publish:noop", noop, err)
@@ -191,12 +192,12 @@ func TestCurateHandlerStoresProposals(t *testing.T) {
 	if want := "curate:" + version + "+proposals:1+rejected:0+written:1"; ref != want {
 		t.Fatalf("ref = %q, want %q", ref, want)
 	}
-	links, err := ListLinks(ctx, db, LinkFilter{})
+	links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{})
 	if err != nil || len(links) != 1 {
 		t.Fatalf("links = %+v, %v", links, err)
 	}
 	link := links[0]
-	if link.Status != LinkStatusProposed || link.Relation != "same_topic" || link.Model != "stub-curator" {
+	if link.Status != memorylink.LinkStatusProposed || link.Relation != "same_topic" || link.Model != "stub-curator" {
 		t.Errorf("link = %+v, want a proposed same_topic link from stub-curator", link)
 	}
 	if len(link.EvidenceTurnIDs) != 1 || link.EvidenceTurnIDs[0] != "t1" {
@@ -212,7 +213,7 @@ func TestCurateHandlerStoresProposals(t *testing.T) {
 	} else if !strings.Contains(ref, "written:0") {
 		t.Errorf("replay ref = %q, want no writes", ref)
 	}
-	if links, err := ListLinks(ctx, db, LinkFilter{}); err != nil || len(links) != 1 {
+	if links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{}); err != nil || len(links) != 1 {
 		t.Fatalf("links after replay = %+v, %v", links, err)
 	}
 
@@ -227,7 +228,7 @@ func TestCurateHandlerStoresProposals(t *testing.T) {
 	if !strings.Contains(ref, "+skipped:source-changed") {
 		t.Errorf("ref = %q, want source-changed", ref)
 	}
-	if links, err := ListLinks(ctx, db, LinkFilter{}); err != nil || len(links) != 1 {
+	if links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{}); err != nil || len(links) != 1 {
 		t.Fatalf("links after rejected proposal = %+v, %v", links, err)
 	}
 }
@@ -318,7 +319,7 @@ func TestCurateHandlerSkipsWithoutCommand(t *testing.T) {
 	if ref != "curate:auto-v1+skipped:no-command" {
 		t.Errorf("ref = %q, want a skipped result", ref)
 	}
-	links, err := ListLinks(context.Background(), db, LinkFilter{})
+	links, err := memorylink.ListLinks(context.Background(), db, memorylink.LinkFilter{})
 	if err != nil || len(links) != 0 {
 		t.Fatalf("skipped curation wrote links: %+v, %v", links, err)
 	}
@@ -356,7 +357,7 @@ func TestCurateHandlerSkipsSupersededVersion(t *testing.T) {
 	if _, err := os.Stat(side); !os.IsNotExist(err) {
 		t.Errorf("stale job ran the curator: stat err = %v, want not-exist", err)
 	}
-	links, err := ListLinks(ctx, db, LinkFilter{})
+	links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{})
 	if err != nil || len(links) != 0 {
 		t.Fatalf("stale curation wrote links: %+v, %v", links, err)
 	}
@@ -393,7 +394,7 @@ func TestCurateHandlerRejectsMissingVersion(t *testing.T) {
 		!strings.Contains(err.Error(), "annotation_version is required") {
 		t.Fatalf("whitespace-only version err = %v, want it to mention annotation_version", err)
 	}
-	links, err := ListLinks(ctx, db, LinkFilter{})
+	links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{})
 	if err != nil || len(links) != 0 {
 		t.Fatalf("malformed job wrote links: %+v, %v", links, err)
 	}
@@ -419,7 +420,7 @@ func TestCurateHandlerRejectsPaddedVersion(t *testing.T) {
 	if _, statErr := os.Stat(side); !os.IsNotExist(statErr) {
 		t.Errorf("padded-version job ran the curator: stat err = %v, want not-exist", statErr)
 	}
-	if links, err := ListLinks(ctx, db, LinkFilter{}); err != nil || len(links) != 0 {
+	if links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{}); err != nil || len(links) != 0 {
 		t.Fatalf("padded-version job wrote links: %+v, %v", links, err)
 	}
 }
@@ -491,7 +492,7 @@ func TestCurateStaleJobNeverWritesLinks(t *testing.T) {
 	if _, err := os.Stat(side); !os.IsNotExist(err) {
 		t.Errorf("stale job ran the curator: stat err = %v, want not-exist", err)
 	}
-	if links, err := ListLinks(ctx, db, LinkFilter{}); err != nil || len(links) != 0 {
+	if links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{}); err != nil || len(links) != 0 {
 		t.Fatalf("stale curation wrote links: %+v, %v", links, err)
 	}
 
@@ -510,7 +511,7 @@ func TestCurateStaleJobNeverWritesLinks(t *testing.T) {
 	if _, err := os.Stat(side); err != nil {
 		t.Errorf("current job did not run the curator: %v", err)
 	}
-	if links, err := ListLinks(ctx, db, LinkFilter{}); err != nil || len(links) != 1 {
+	if links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{}); err != nil || len(links) != 1 {
 		t.Fatalf("current curation links = %+v, %v; want 1", links, err)
 	}
 }
@@ -576,7 +577,7 @@ func TestCurateHandlerRechecksVersionBeforeWriting(t *testing.T) {
 	if _, err := os.Stat(side); err != nil {
 		t.Fatalf("curator did not run: %v", err)
 	}
-	if links, err := ListLinks(ctx, db, LinkFilter{}); err != nil || len(links) != 0 {
+	if links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{}); err != nil || len(links) != 0 {
 		t.Fatalf("superseded mid-run job wrote links: %+v, %v", links, err)
 	}
 }

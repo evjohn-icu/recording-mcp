@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
 )
@@ -31,9 +32,8 @@ const (
 // validated memory candidates into its derived annotation view and records the
 // outcome of the attempt.
 type PublishHandler struct {
-	DB               *sql.DB
-	Store            *memory.Store
-	ProcessorVersion string
+	DB    *sql.DB
+	Store *memory.Store
 }
 
 // Execute implements worker.Executor. It reads conversation_id from the job
@@ -48,9 +48,7 @@ func (h *PublishHandler) Execute(ctx context.Context, job process.Job) (string, 
 	if h.Store == nil {
 		return "", errors.New("pipeline: PublishHandler.Store is required")
 	}
-	var payload struct {
-		ConversationID string `json:"conversation_id"`
-	}
+	var payload jobproto.PublishPayload
 	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
 		return "", fmt.Errorf("pipeline: decode payload: %w", err)
 	}
@@ -136,7 +134,8 @@ func (h *PublishHandler) publish(ctx context.Context, conversationID, expectedVe
 
 	if err := h.Store.ApplyAnnotations(ctx, conversationID, expected, merged); err != nil {
 		status := "failed"
-		if strings.Contains(err.Error(), "annotation version conflict") {
+		var conflict *memory.AnnotationConflictError
+		if errors.As(err, &conflict) {
 			status = "conflict"
 		}
 		rec := PublicationRun{

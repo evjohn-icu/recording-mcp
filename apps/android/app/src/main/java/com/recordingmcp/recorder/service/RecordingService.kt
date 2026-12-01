@@ -75,6 +75,7 @@ class RecordingService : Service() {
             return
         }
         val graph = Graph.get(applicationContext)
+        val pairingTargetId = graph.settings.pairingTarget()?.id
         val recordingId = UUID.randomUUID().toString()
         activeRecordingId = recordingId
 
@@ -106,6 +107,7 @@ class RecordingService : Service() {
                     totalSamples = null,
                     durationMs = null,
                     createdAt = now,
+                    pairingTargetId = pairingTargetId,
                 ),
             )
         }

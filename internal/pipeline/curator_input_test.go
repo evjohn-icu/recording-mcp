@@ -10,6 +10,22 @@ import (
 	"recordingmcp/internal/semantic"
 )
 
+func seedTopic(t *testing.T, db *sql.DB, id string) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT INTO topics(id,title) VALUES(?,?)`, id, "title "+id); err != nil {
+		t.Fatalf("insert topic %s: %v", id, err)
+	}
+}
+
+func seedTurn(t *testing.T, db *sql.DB, id string) {
+	t.Helper()
+	if _, err := db.Exec(
+		`INSERT INTO turns(id,conversation_id,recording_id,segment_index,content,source_sha256,transcript_version,original_turn_id,turn_json)
+		 VALUES(?,'conv','rec',0,'text','sha','v1',?, '{}')`, id, id); err != nil {
+		t.Fatalf("insert turn %s: %v", id, err)
+	}
+}
+
 func seedCuratorInput(t *testing.T, db *sql.DB) {
 	t.Helper()
 	seedConversationVersion(t, db, "curator:target", "v1")

@@ -19,8 +19,8 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"recordingmcp/internal/memorylink"
 	"recordingmcp/internal/migrations"
-	"recordingmcp/internal/pipeline"
 	"recordingmcp/internal/profile"
 )
 
@@ -64,7 +64,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return errors.New("--input is required")
 	}
 
-	links, err := pipeline.DecodeProposalFile(*inputPath)
+	links, err := memorylink.DecodeProposalFile(*inputPath)
 	if err != nil {
 		return fmt.Errorf("decode %s: %w", *inputPath, err)
 	}
@@ -76,7 +76,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	defer db.Close()
 
-	validated, err := pipeline.ValidateTopicLinks(ctx, db, links)
+	validated, err := memorylink.ValidateTopicLinks(ctx, db, links)
 	if err != nil {
 		return fmt.Errorf("validate links: %w", err)
 	}
@@ -90,9 +90,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	var outcomes []pipeline.InsertedLink
+	var outcomes []memorylink.InsertedLink
 	if !*dryRun {
-		outcomes, err = pipeline.InsertLinks(ctx, db, *model, validated, time.Now())
+		outcomes, err = memorylink.InsertLinks(ctx, db, *model, validated, time.Now())
 		if err != nil {
 			return fmt.Errorf("insert links: %w", err)
 		}
@@ -109,20 +109,20 @@ func run(args []string, stdout, stderr io.Writer) error {
 		// InsertLinks reports one outcome per stored proposal, in the same
 		// order, skipping rejected and foreign-kind entries; mirror that skip
 		// rule to attach each outcome to its line.
-		if !*dryRun && v.Kind == "topic_link" && v.Status == "validated" {
+		if !*dryRun && v.Kind == "topic_link" && v.Status == memorylink.LinkStatusValidated {
 			outcome := outcomes[next].Outcome
 			next++
 			switch outcome {
-			case pipeline.LinkInserted:
+			case memorylink.LinkInserted:
 				written++
-			case pipeline.LinkRefreshed:
+			case memorylink.LinkRefreshed:
 				written++
 				marker = " (refreshed pending suggestion)"
-			case pipeline.LinkRejectionHeld:
+			case memorylink.LinkRejectionHeld:
 				marker = " (rejected earlier; unchanged)"
-			case pipeline.LinkUnchanged:
+			case memorylink.LinkUnchanged:
 				marker = " (unchanged)"
-			case pipeline.LinkConfirmed:
+			case memorylink.LinkConfirmed:
 				marker = " (already confirmed)"
 			}
 		}

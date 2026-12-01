@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PINS = ROOT / "scripts" / "model-revisions.json"
-SELECT_GO = ROOT / "internal" / "cloudsync" / "select.go"
+SELECT_GO = ROOT / "internal" / "asrprovider" / "select.go"
 ASR_PY = ROOT / "scripts" / "local-asr.py"
 
 
@@ -27,7 +27,7 @@ def go_const(name: str) -> str:
     source = SELECT_GO.read_text(encoding="utf-8")
     match = re.search(rf'^\s*{re.escape(name)}\s*=\s*"([^"]+)"', source, re.MULTILINE)
     if not match:
-        raise AssertionError(f"internal/cloudsync/select.go has no constant {name}")
+        raise AssertionError(f"internal/asrprovider/select.go has no constant {name}")
     return match.group(1)
 
 
@@ -57,6 +57,30 @@ class ModelPinTests(unittest.TestCase):
             "ark": pins["asr_ark"]["revision"],
             "qwen": pins["asr_qwen"]["revision"],
         })
+
+    def test_go_whisper_selector_matches_pins(self) -> None:
+        pins = load_pins()
+        self.assertEqual(go_const("defaultWhisperLargeV3Model"), pins["asr_whisper_large_v3"]["repo_id"])
+        self.assertEqual(go_const("defaultWhisperLargeV3Revision"), pins["asr_whisper_large_v3"]["revision"])
+        self.assertEqual(go_const("defaultWhisperTurboModel"), pins["asr_whisper_turbo"]["repo_id"])
+        self.assertEqual(go_const("defaultWhisperTurboRevision"), pins["asr_whisper_turbo"]["revision"])
+
+    def test_runner_whisper_aliases_match_pins(self) -> None:
+        pins = load_pins()
+        self.assertEqual(python_dict("WHISPER_MODELS"), {
+            "large-v3": pins["asr_whisper_large_v3"]["repo_id"],
+            "turbo": pins["asr_whisper_turbo"]["repo_id"],
+        })
+        self.assertEqual(python_dict("WHISPER_REVISIONS"), {
+            "large-v3": pins["asr_whisper_large_v3"]["revision"],
+            "turbo": pins["asr_whisper_turbo"]["revision"],
+        })
+
+    def test_whisper_pins_carry_model_bin_sha256(self) -> None:
+        pins = load_pins()
+        for name in ("asr_whisper_large_v3", "asr_whisper_turbo"):
+            with self.subTest(model=name):
+                self.assertRegex(pins[name]["model_bin_sha256"], r"^[0-9a-f]{64}$")
 
     def test_pins_are_commit_shas(self) -> None:
         for name, model in load_pins().items():

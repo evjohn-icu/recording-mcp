@@ -1,4 +1,4 @@
-package pipeline
+package memorylink
 
 import (
 	"context"
@@ -94,7 +94,7 @@ func TestValidateTopicLinksAcceptsValid(t *testing.T) {
 		p.Relation = relation
 		p.Confidence = 0
 		got := validateOne(t, db, p)
-		if got.Status != linkStatusValidated {
+		if got.Status != LinkStatusValidated {
 			t.Errorf("relation %q: status = %q (%s), want validated", relation, got.Status, got.RejectionReason)
 		}
 		if got.RejectionReason != "" {
@@ -109,7 +109,7 @@ func TestValidateTopicLinksAcceptsValid(t *testing.T) {
 	p := baseLinkProposal()
 	p.Confidence = 1
 	p.Reason = strings.Repeat("x", maxLinkReasonRunes)
-	if got := validateOne(t, db, p); got.Status != linkStatusValidated {
+	if got := validateOne(t, db, p); got.Status != LinkStatusValidated {
 		t.Errorf("boundary proposal rejected: %s", got.RejectionReason)
 	}
 }
@@ -169,7 +169,7 @@ func TestValidateTopicLinksKeepsInputOrder(t *testing.T) {
 	if len(out) != 2 {
 		t.Fatalf("got %d links, want 2", len(out))
 	}
-	if out[0].Status != LinkStatusRejected || out[1].Status != linkStatusValidated {
+	if out[0].Status != LinkStatusRejected || out[1].Status != LinkStatusValidated {
 		t.Fatalf("order not preserved: %q, %q", out[0].Status, out[1].Status)
 	}
 }
@@ -181,7 +181,7 @@ func TestInsertLinksIdempotent(t *testing.T) {
 	now := time.UnixMilli(1_700_000_000_000)
 
 	p := baseLinkProposal()
-	links := []ValidatedLink{{LinkProposal: p, Status: linkStatusValidated}}
+	links := []ValidatedLink{{LinkProposal: p, Status: LinkStatusValidated}}
 
 	inserted1, err := InsertLinks(ctx, db, "curator-model", links, now)
 	if err != nil {
@@ -242,7 +242,7 @@ func TestInsertLinksSkipsRejectedAndForeignKinds(t *testing.T) {
 	ctx := context.Background()
 
 	rejected := ValidatedLink{LinkProposal: baseLinkProposal(), Status: LinkStatusRejected, RejectionReason: "reason is empty"}
-	foreign := ValidatedLink{LinkProposal: baseLinkProposal(), Status: linkStatusValidated}
+	foreign := ValidatedLink{LinkProposal: baseLinkProposal(), Status: LinkStatusValidated}
 	foreign.Kind = "note_link"
 	foreign.ToTopicID = "topic-3"
 
@@ -438,7 +438,7 @@ func TestInsertLinksReproposalSemantics(t *testing.T) {
 	validated := func(p LinkProposal) []ValidatedLink {
 		t.Helper()
 		out, err := ValidateTopicLinks(ctx, db, []LinkProposal{p})
-		if err != nil || len(out) != 1 || out[0].Status != linkStatusValidated {
+		if err != nil || len(out) != 1 || out[0].Status != LinkStatusValidated {
 			t.Fatalf("ValidateTopicLinks(%+v) = %+v, %v", p, out, err)
 		}
 		return out
@@ -607,7 +607,7 @@ func TestValidateTopicLinksRejectsSupersededEvidence(t *testing.T) {
 
 	current := baseLinkProposal()
 	current.EvidenceTurnIDs = []string{"turn-new"}
-	if got := validateOne(t, db, current); got.Status != linkStatusValidated {
+	if got := validateOne(t, db, current); got.Status != LinkStatusValidated {
 		t.Fatalf("current-evidence proposal = %q (%s), want validated", got.Status, got.RejectionReason)
 	}
 }
@@ -627,7 +627,7 @@ func TestMemoryLinkStaleAfterEvidenceSuperseded(t *testing.T) {
 	p := baseLinkProposal()
 	p.EvidenceTurnIDs = []string{"turn-v1"}
 	validated, err := ValidateTopicLinks(ctx, db, []LinkProposal{p})
-	if err != nil || len(validated) != 1 || validated[0].Status != linkStatusValidated {
+	if err != nil || len(validated) != 1 || validated[0].Status != LinkStatusValidated {
 		t.Fatalf("validate current-evidence proposal = %+v, %v", validated, err)
 	}
 	inserted, err := InsertLinks(ctx, db, "curator", validated, time.UnixMilli(1_700_000_000_000))
@@ -692,7 +692,7 @@ func TestLinkReproposalAfterSupersedeKeepsHistory(t *testing.T) {
 	old := baseLinkProposal()
 	old.EvidenceTurnIDs = []string{"turn-v1"}
 	validatedOld, err := ValidateTopicLinks(ctx, db, []LinkProposal{old})
-	if err != nil || len(validatedOld) != 1 || validatedOld[0].Status != linkStatusValidated {
+	if err != nil || len(validatedOld) != 1 || validatedOld[0].Status != LinkStatusValidated {
 		t.Fatalf("validate old proposal = %+v, %v", validatedOld, err)
 	}
 	insertedOld, err := InsertLinks(ctx, db, "curator-a", validatedOld, t0)
@@ -722,7 +722,7 @@ func TestLinkReproposalAfterSupersedeKeepsHistory(t *testing.T) {
 	fresh.EvidenceTurnIDs = []string{"turn-v2"}
 	fresh.Reason = "follow-up recorded after the transcript revision was replaced"
 	validatedFresh, err := ValidateTopicLinks(ctx, db, []LinkProposal{fresh})
-	if err != nil || len(validatedFresh) != 1 || validatedFresh[0].Status != linkStatusValidated {
+	if err != nil || len(validatedFresh) != 1 || validatedFresh[0].Status != LinkStatusValidated {
 		t.Fatalf("validate fresh proposal = %+v, %v", validatedFresh, err)
 	}
 	insertedFresh, err := InsertLinks(ctx, db, "curator-b", validatedFresh, t0.Add(time.Hour))
@@ -796,14 +796,14 @@ func TestInsertLinksFoldsReversedSymmetricProposal(t *testing.T) {
 			ctx := context.Background()
 			now := time.UnixMilli(1_700_000_000_000)
 
-			first, err := InsertLinks(ctx, db, "model", []ValidatedLink{{LinkProposal: tc.first, Status: linkStatusValidated}}, now)
+			first, err := InsertLinks(ctx, db, "model", []ValidatedLink{{LinkProposal: tc.first, Status: LinkStatusValidated}}, now)
 			if err != nil {
 				t.Fatalf("first InsertLinks: %v", err)
 			}
 			if len(first) != 1 || first[0].Outcome != LinkInserted {
 				t.Fatalf("first outcomes = %+v, want one inserted", first)
 			}
-			second, err := InsertLinks(ctx, db, "model", []ValidatedLink{{LinkProposal: tc.next, Status: linkStatusValidated}}, now.Add(time.Hour))
+			second, err := InsertLinks(ctx, db, "model", []ValidatedLink{{LinkProposal: tc.next, Status: LinkStatusValidated}}, now.Add(time.Hour))
 			if err != nil {
 				t.Fatalf("second InsertLinks: %v", err)
 			}
@@ -836,8 +836,8 @@ func TestInsertLinksFoldsReverseWithinOneBatch(t *testing.T) {
 	reverse.FromTopicID, reverse.ToTopicID = reverse.ToTopicID, reverse.FromTopicID
 
 	out, err := InsertLinks(ctx, db, "model", []ValidatedLink{
-		{LinkProposal: forward, Status: linkStatusValidated},
-		{LinkProposal: reverse, Status: linkStatusValidated},
+		{LinkProposal: forward, Status: LinkStatusValidated},
+		{LinkProposal: reverse, Status: LinkStatusValidated},
 	}, time.UnixMilli(1_700_000_000_000))
 	if err != nil {
 		t.Fatalf("InsertLinks: %v", err)
@@ -866,8 +866,8 @@ func TestInsertLinksKeepsDirectedReversal(t *testing.T) {
 	reverse.FromTopicID, reverse.ToTopicID = reverse.ToTopicID, reverse.FromTopicID
 
 	out, err := InsertLinks(ctx, db, "model", []ValidatedLink{
-		{LinkProposal: forward, Status: linkStatusValidated},
-		{LinkProposal: reverse, Status: linkStatusValidated},
+		{LinkProposal: forward, Status: LinkStatusValidated},
+		{LinkProposal: reverse, Status: LinkStatusValidated},
 	}, time.UnixMilli(1_700_000_000_000))
 	if err != nil {
 		t.Fatalf("InsertLinks: %v", err)
@@ -921,7 +921,7 @@ func TestInsertLinksCanonicalizesLegacyReversedRow(t *testing.T) {
 					t.Fatalf("seed legacy row: %v", err)
 				}
 
-				out, err := InsertLinks(ctx, db, "model", []ValidatedLink{{LinkProposal: order.proposal, Status: linkStatusValidated}}, now.Add(time.Hour))
+				out, err := InsertLinks(ctx, db, "model", []ValidatedLink{{LinkProposal: order.proposal, Status: LinkStatusValidated}}, now.Add(time.Hour))
 				if err != nil {
 					t.Fatalf("InsertLinks: %v", err)
 				}
@@ -1025,7 +1025,7 @@ func TestProposalBoundsAcceptExactlyAtLimit(t *testing.T) {
 		seedTurn(t, db, id)
 		p.EvidenceTurnIDs[i] = id
 	}
-	if got := validateOne(t, db, p); got.Status != linkStatusValidated {
+	if got := validateOne(t, db, p); got.Status != LinkStatusValidated {
 		t.Fatalf("exact-evidence proposal rejected: %s", got.RejectionReason)
 	}
 }

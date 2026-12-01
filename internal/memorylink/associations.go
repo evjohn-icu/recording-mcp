@@ -1,4 +1,5 @@
-package pipeline
+// Package memorylink validates, stores and reviews evidence-backed topic links.
+package memorylink
 
 import (
 	"bytes"
@@ -25,7 +26,7 @@ import (
 // human review, because the curator never merges automatically. ReviewLink
 // later moves rows between "proposed", "confirmed" and "rejected".
 const (
-	linkStatusValidated = "validated"
+	LinkStatusValidated = "validated"
 
 	// LinkStatusProposed marks a stored suggestion that no human has reviewed.
 	LinkStatusProposed = "proposed"
@@ -196,6 +197,10 @@ type LinkFilter struct {
 	Limit   int    // 0 means no limit
 }
 
+type queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 // ValidateTopicLinks checks each proposal against the topic-link rules: the
 // kind must be "topic_link", both topics must exist and differ, the relation
 // must be one of the known values, the reason must be non-empty and at most
@@ -204,11 +209,7 @@ type LinkFilter struct {
 // returned in input order with its status; a rejected proposal keeps its
 // original fields and gains a RejectionReason. The error is only non-nil for a
 // database failure.
-func ValidateTopicLinks(ctx context.Context, db *sql.DB, proposals []LinkProposal) ([]ValidatedLink, error) {
-	return validateTopicLinks(ctx, db, proposals)
-}
-
-func validateTopicLinks(ctx context.Context, db curatorQueryer, proposals []LinkProposal) ([]ValidatedLink, error) {
+func ValidateTopicLinks(ctx context.Context, db queryer, proposals []LinkProposal) ([]ValidatedLink, error) {
 	// Collect the ids that need to exist so existence is resolved with one
 	// query per table instead of one query per proposal.
 	topicIDs := make([]string, 0, len(proposals)*2)
@@ -249,7 +250,7 @@ func validateTopicLinks(ctx context.Context, db curatorQueryer, proposals []Link
 			link.Status = LinkStatusRejected
 			link.RejectionReason = reason
 		default:
-			link.Status = linkStatusValidated
+			link.Status = LinkStatusValidated
 		}
 		out = append(out, link)
 	}
@@ -302,9 +303,13 @@ func rejectionReason(p LinkProposal, topics, turns, currentTurns map[string]bool
 	return ""
 }
 
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
 // existingIDs returns the subset of ids present in the given table. The table
 // name is a package-internal constant, never caller input.
-func existingIDs(ctx context.Context, db curatorQueryer, table string, ids []string) (map[string]bool, error) {
+func existingIDs(ctx context.Context, db queryer, table string, ids []string) (map[string]bool, error) {
 	found := map[string]bool{}
 	if len(ids) == 0 {
 		return found, nil
@@ -354,7 +359,7 @@ func existingIDs(ctx context.Context, db curatorQueryer, table string, ids []str
 // turnExistence resolves which turn ids exist and which of those belong to
 // the current transcript revision (legacy turns without attachment rows are
 // current). A superseded turn exists but is not current.
-func turnExistence(ctx context.Context, db curatorQueryer, ids []string) (map[string]bool, map[string]bool, error) {
+func turnExistence(ctx context.Context, db queryer, ids []string) (map[string]bool, map[string]bool, error) {
 	existing := map[string]bool{}
 	current := map[string]bool{}
 	unique := make([]string, 0, len(ids))
@@ -476,7 +481,7 @@ func InsertLinks(ctx context.Context, db *sql.DB, model string, links []Validate
 		return nil, fmt.Errorf("pipeline: insert links: begin: %w", err)
 	}
 	defer tx.Rollback()
-	out, err := insertLinksTx(ctx, tx, model, links, now)
+	out, err := InsertLinksTx(ctx, tx, model, links, now)
 	if err != nil {
 		return nil, err
 	}
@@ -486,13 +491,17 @@ func InsertLinks(ctx context.Context, db *sql.DB, model string, links []Validate
 	return out, nil
 }
 
-func insertLinksTx(ctx context.Context, tx *sql.Tx, model string, links []ValidatedLink, now time.Time) ([]InsertedLink, error) {
+// InsertLinksTx applies the same proposal writes within the caller's transaction.
+func InsertLinksTx(ctx context.Context, tx *sql.Tx, model string, links []ValidatedLink, now time.Time) ([]InsertedLink, error) {
 	out := make([]InsertedLink, 0, len(links))
 	for _, l := range links {
-		if l.Kind != "topic_link" || l.Status != linkStatusValidated {
+		if l.Kind != "topic_link" || l.Status != LinkStatusValidated {
 			continue
 		}
-		evidenceJSON, err := json.Marshal(evidenceOrEmpty(l.EvidenceTurnIDs))
+		if l.EvidenceTurnIDs == nil {
+			l.EvidenceTurnIDs = []string{}
+		}
+		evidenceJSON, err := json.Marshal(l.EvidenceTurnIDs)
 		if err != nil {
 			return nil, fmt.Errorf("pipeline: insert links: marshal evidence: %w", err)
 		}

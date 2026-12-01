@@ -41,7 +41,11 @@ echo $$ > "$STUB_PID_FILE"
   echo "ASR_LOCK=${ASR_LOCK:-}"
   echo "ASR_PROVIDER=${ASR_PROVIDER:-}"
   echo "ASR_TIMEOUT=${ASR_TIMEOUT:-}"
+  echo "ASR_MODEL=${ASR_MODEL:-}"
+  echo "ASR_DTYPE=${ASR_DTYPE:-}"
+  echo "ASR_PYTHON=${ASR_PYTHON:-}"
   echo "WORKER_HEALTH_PORT=${WORKER_HEALTH_PORT:-}"
+  echo "WORKER_STAGES=${WORKER_STAGES:-}"
   echo "EMBED_PROVIDER=${EMBED_PROVIDER:-}"
   echo "EMBED_ENDPOINT=${EMBED_ENDPOINT:-}"
   echo "SEMANTIC_PROVIDER=${SEMANTIC_PROVIDER:-}"
@@ -181,6 +185,24 @@ class GPUUpTests(unittest.TestCase):
         self.assertEqual(payload["model_load_ms"], 1234)
         self.assertIn("check passed", proc.stdout)
 
+    def test_whisper_turbo_quantized_launch_preserves_model_and_runtime(self):
+        pins = json.loads(PINS.read_text())["models"]
+        model = pins.get("asr_whisper_turbo", {
+            "repo_id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+            "revision": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+        })
+        snapshot = self.hf_root / f"models--{model['repo_id'].replace('/', '--')}" / "snapshots" / model["revision"]
+        snapshot.mkdir(parents=True, exist_ok=True)
+        proc = self.run_launcher("--profile", "fixture", "--backend", "whisper",
+                                 "--model", "turbo", "--dtype", "int8_float16",
+                                 "--cycles", "2", "--no-build", STUB_VRAM_FREE="3000")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log = self.log.read_text()
+        self.assertIn("ASR_PROVIDER=whisper", log)
+        self.assertIn("ASR_MODEL=turbo", log)
+        self.assertIn("ASR_DTYPE=int8_float16", log)
+        self.assertIn(f"ASR_PYTHON={self.root / 'bin' / 'python'}", log)
+
     def test_cold_start_waits_for_health(self):
         # A single cycle owns the foreground: readiness is printed only after
         # both health checks pass, and TERM writes the shutdown artifact.
@@ -294,6 +316,65 @@ while :; do sleep 0.05; done
         self.assertEqual(code, 130, "an interrupted acceptance run must not exit 0")
         startup = json.loads((self.artifacts / "startup.json").read_text())
         self.assertLess(len(startup["cycles"]), 3)
+
+    def test_configured_listener_ports_must_be_distinct(self):
+        for web, worker, embed in [(8789, 8790, 8790), (8790, 8791, 8790), (8788, 8788, 8790)]:
+            with self.subTest(web=web, worker=worker):
+                config = self.root / "config"
+                config.write_text(f"WORKER_HEALTH_PORT={worker}\nEMBED_PORT={embed}\n")
+                config.chmod(0o600)
+                proc = self.run_launcher("--backend", "ark", "--port", str(web), "--env-file", str(config),
+                                         "--with-embedding", "--check", "--no-build")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("distinct", proc.stderr)
+                self.assertFalse((self.artifacts / "probe.json").exists())
+
+    def test_env_file_assignments_override_and_reach_stack_without_export(self):
+        config = self.root / "config"
+        config.write_text("PORT=18888\nWORKER_STAGES=transcribe\n")
+        config.chmod(0o600)
+        proc = self.run_launcher("--profile", "fixture", "--backend", "ark", "--port", "19000",
+                                 "--env-file", str(config), "--cycles", "2", "--no-build", WORKER_STAGES="embed")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log = self.log.read_text()
+        self.assertIn("start fixture 18888 ", log)
+        self.assertIn("WORKER_HEALTH_PORT=18889", log)
+        self.assertIn("WORKER_STAGES=transcribe", log)
+
+    def test_healthy_http_from_another_service_does_not_satisfy_worker(self):
+        self.stub("bin/curl", "#!/bin/sh\necho '{\"status\":\"ok\",\"database\":\"ok\"}'\n")
+        proc = self.run_launcher("--profile", "fixture", "--backend", "ark", "--cycles", "2", "--no-build",
+                                 PATH=f"{self.root / 'bin'}:{os.environ['PATH']}",
+                                 LOCAL_GPU_UP_HEALTH_CMD="", LOCAL_GPU_UP_WORKER_HEALTH_CMD="",
+                                 LOCAL_GPU_UP_HEALTH_TIMEOUT="2")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("Recording-MCP ready", proc.stdout)
+        self.assertIn("did not become healthy", proc.stderr)
+
+    def test_unexpected_exit_after_readiness_fails_foreground_launcher(self):
+        for service in ("stack", "embedding"):
+            with self.subTest(service=service):
+                marker = self.root / "exit-now"
+                marker.unlink(missing_ok=True)
+                child = f'while [ ! -f "{marker}" ]; do sleep .05; done; exit 7'
+                env = self.env(LOCAL_GPU_UP_EMBED_HEALTH_CMD="true", LOCAL_GPU_UP_EMBED_CMD=child)
+                args = ["--with-embedding"] if service == "embedding" else []
+                if service == "stack":
+                    self.stub("bin/launch.sh", "#!/bin/sh\n" + child + "\n")
+                else:
+                    self.stub("bin/launch.sh", START_STUB)
+                with subprocess.Popen([str(self.root / "scripts" / "local-gpu-up.sh"), "--profile", "fixture",
+                                       "--backend", "ark", "--no-build", *args], env=env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) as proc:
+                    try:
+                        self.assertTrue(any("Recording-MCP ready" in line for line in proc.stdout))
+                        marker.touch()
+                        self.assertEqual(proc.wait(timeout=10), 7, proc.stderr.read() if proc.poll() else "")
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+                    if service == "embedding":
+                        self.assertIn("stop", self.log.read_text())
 
     def test_unhealthy_stack_fails(self):
         proc = self.run_launcher("--profile", "fixture", "--backend", "ark", "--no-build",

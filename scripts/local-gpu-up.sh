@@ -13,6 +13,8 @@ PROFILE=${RECORDING_PROFILE:-home}
 PORT=8788
 PROFILES_ROOT="$ROOT/data/profiles"
 BACKEND=qwen
+MODEL=${ASR_MODEL:-}
+DTYPE=${ASR_DTYPE:-float16}
 ENV_FILE=""
 CHECK=0
 BUILD=1
@@ -23,7 +25,8 @@ WORKER_HEALTH_PORT=
 usage() {
   cat <<'EOF'
 usage: local-gpu-up.sh [--profile NAME] [--port N] [--profiles-root DIR]
-                       [--backend ark|qwen] [--env-file PATH] [--check]
+                       [--backend ark|qwen|whisper] [--model large-v3|turbo]
+                       [--dtype float16|int8_float16] [--env-file PATH] [--check]
                        [--no-build] [--cycles N] [--with-embedding]
 EOF
 }
@@ -34,6 +37,8 @@ while [ "$#" -gt 0 ]; do
     --port) PORT=${2:?}; shift 2 ;;
     --profiles-root) PROFILES_ROOT=${2:?}; shift 2 ;;
     --backend) BACKEND=${2:?}; shift 2 ;;
+    --model) MODEL=${2:?}; shift 2 ;;
+    --dtype) DTYPE=${2:?}; shift 2 ;;
     --env-file) ENV_FILE=${2:?}; shift 2 ;;
     --check) CHECK=1; shift ;;
     --no-build) BUILD=0; shift ;;
@@ -48,8 +53,7 @@ case "$PROFILE" in ''|*[!a-zA-Z0-9_-]*) echo "local-gpu-up: invalid profile name
 case "$PORT" in ''|*[!0-9]*) echo "local-gpu-up: port must be numeric" >&2; exit 2 ;; esac
 case "$CYCLES" in ''|*[!0-9]*) echo "local-gpu-up: cycles must be numeric" >&2; exit 2 ;; esac
 if [ "$CYCLES" -lt 1 ]; then echo "local-gpu-up: --cycles must be at least 1" >&2; exit 2; fi
-case "$BACKEND" in ark|qwen) ;; *) echo "local-gpu-up: backend must be ark or qwen" >&2; exit 2 ;; esac
-WORKER_HEALTH_PORT=${WORKER_HEALTH_PORT:-$((PORT + 1))}
+case "$BACKEND" in ark|qwen|whisper) ;; *) echo "local-gpu-up: backend must be ark, qwen or whisper" >&2; exit 2 ;; esac
 die() { echo "local-gpu-up: $*" >&2; exit 1; }
 
 if [ -n "$ENV_FILE" ]; then
@@ -71,13 +75,38 @@ if [ -n "$ENV_FILE" ]; then
   # Re-validate anything the file may have overridden.
   case "$PROFILE" in ''|*[!a-zA-Z0-9_-]*) die "invalid profile name from env file" ;; esac
   case "$PORT" in ''|*[!0-9]*) die "port must be numeric" ;; esac
-  case "$BACKEND" in ark|qwen) ;; *) die "backend must be ark or qwen" ;; esac
+  case "$BACKEND" in ark|qwen|whisper) ;; *) die "backend must be ark, qwen or whisper" ;; esac
 fi
+normalize_port() {
+  [[ $1 =~ ^0*([1-9][0-9]{0,4})$ ]] && (( BASH_REMATCH[1] <= 65535 )) || return 1
+  echo "${BASH_REMATCH[1]}"
+}
+PORT=$(normalize_port "$PORT") || die "invalid web port"
+WORKER_HEALTH_PORT=$(normalize_port "${WORKER_HEALTH_PORT:-$((PORT + 1))}") || die "invalid worker health port"
+EMBED_PORT=$(normalize_port "${EMBED_PORT:-8790}") || die "invalid embedding port"
+if [ "$PORT" = "$WORKER_HEALTH_PORT" ] || { { [ "$WITH_EMBEDDING" = 1 ] || [ "${EMBED_PROVIDER:-}" = local ]; } && { [ "$EMBED_PORT" = "$PORT" ] || [ "$EMBED_PORT" = "$WORKER_HEALTH_PORT" ]; }; }; then
+  die "listener ports must be distinct"
+fi
+LOCAL_GPU_WORKER_ID="local-gpu-$$"
+export LOCAL_GPU_WORKER_ID
+MODEL=${MODEL:-${ASR_MODEL:-}}
+DTYPE=${ASR_DTYPE:-$DTYPE}
+case "$BACKEND" in
+  whisper)
+    MODEL=${MODEL:-large-v3}
+    case "$MODEL" in large-v3|turbo) ;; *) die "Whisper launcher model must be large-v3 or turbo" ;; esac
+    case "$DTYPE" in float16|int8_float16) ;; *) die "Whisper dtype must be float16 or int8_float16" ;; esac
+    ;;
+  *) [ "$DTYPE" = float16 ] || die "ARK/Qwen require float16" ;;
+esac
 SHARED_GPU_LOCK=${ASR_LOCK:-${XDG_RUNTIME_DIR:-$HOME/.local/state}/recording-mcp/recording-mcp-gpu.lock}
 
 TEST_MODE=${LOCAL_GPU_UP_TEST_MODE:-0}
 ARTIFACTS_DIR=$ROOT/artifacts/local-gpu
-PYTHON=$ROOT/.venv-asr/bin/python
+PYTHON=${ASR_PYTHON:-$ROOT/.venv-asr/bin/python}
+if [ "$BACKEND" = whisper ]; then PYTHON=${ASR_PYTHON:-$ROOT/.venv-whisper/bin/python}; fi
+EMBED_PYTHON=$ROOT/.venv-asr/bin/python
+if [ "${LOCAL_GPU_UP_TEST_MODE:-0}" = 1 ]; then EMBED_PYTHON=${LOCAL_GPU_UP_PYTHON:-$EMBED_PYTHON}; fi
 ASR_RUNNER=$ROOT/scripts/local-asr.py
 ASR_PROBE_CMD=
 EMBED_CMD=
@@ -117,7 +146,7 @@ if [ "$TEST_MODE" = 1 ]; then
 fi
 
 # Model code must not inherit API keys or the profile password, matching the
-# Go runner's whitelist (internal/cloudsync.localASREnv).
+# Go runner's whitelist (internal/asrprovider.localASREnv).
 CLEAN_ENV=(env -i)
 for key in PATH HOME TMPDIR TEMP LANG LC_ALL CUDA_VISIBLE_DEVICES CUDA_HOME LD_LIBRARY_PATH \
            HF_HOME HF_HUB_CACHE HF_HUB_OFFLINE TRANSFORMERS_CACHE XDG_CACHE_HOME; do
@@ -145,9 +174,22 @@ free_vram_mb() {
 }
 
 required_vram() {
-  if [ "$BACKEND" = qwen ]; then echo 6000; else echo 4500; fi
+  case "$BACKEND:$MODEL:$DTYPE" in
+    whisper:turbo:int8_float16) echo 2000 ;;
+    whisper:turbo:float16|whisper:large-v3:int8_float16) echo 3000 ;;
+    whisper:large-v3:float16) echo 4800 ;;
+    qwen:*) echo 6000 ;;
+    *) echo 4500 ;;
+  esac
 }
 
+asr_pin_key() {
+  if [ "$BACKEND" = whisper ]; then
+    case "$MODEL" in turbo) echo asr_whisper_turbo ;; *) echo asr_whisper_large_v3 ;; esac
+  else
+    echo asr_"$BACKEND"
+  fi
+}
 preflight() {
   NVIDIA_SMI_BIN=$(command -v "$NVIDIA_SMI" 2>/dev/null || true)
   [ -n "$NVIDIA_SMI_BIN" ] || die "nvidia-smi not found; this launcher requires a local NVIDIA GPU"
@@ -161,11 +203,12 @@ preflight() {
   command -v "$FFPROBE_BIN" >/dev/null 2>&1 || die "ffprobe not found"
   [ -x "$PYTHON" ] || die "ASR interpreter not found: $PYTHON (see docs/productization/local-asr.md)"
   local repo revision dir
-  repo=$(pin asr_"$BACKEND" repo_id)
-  revision=$(pin asr_"$BACKEND" revision)
+  repo=$(pin "$(asr_pin_key)" repo_id)
+  revision=$(pin "$(asr_pin_key)" revision)
   dir=$(snapshot_dir "$repo" "$revision")
   [ -d "$dir" ] || die "pinned ASR model missing: $dir; run scripts/fetch-local-models.sh"
   if embedding_enabled; then
+    [ -x "$EMBED_PYTHON" ] || die "embedding interpreter not found: $EMBED_PYTHON"
     repo=$(pin embed_qwen repo_id)
     revision=$(pin embed_qwen revision)
     dir=$(snapshot_dir "$repo" "$revision")
@@ -213,7 +256,9 @@ run_probe() {
     # Test-only: a stub that prints the same JSON contract.
     sh -c "$ASR_PROBE_CMD" >"$out"
   else
-    "${CLEAN_ENV[@]}" "$PYTHON" "$ASR_RUNNER" --backend "$BACKEND" --probe --device cuda:0 --dtype float16 \
+    local model_args=()
+    if [ -n "$MODEL" ]; then model_args=(--model "$MODEL"); fi
+    "${CLEAN_ENV[@]}" "$PYTHON" "$ASR_RUNNER" --backend "$BACKEND" "${model_args[@]}" --probe --device cuda:0 --dtype "$DTYPE" \
       --load-timeout "${ASR_PROBE_TIMEOUT:-900}" >"$out"
   fi
   ended=$(date +%s%3N)
@@ -286,7 +331,7 @@ start_embedding() {
   if [ -n "${EMBED_CMD:-}" ]; then
     sh -c "$EMBED_CMD" &
   else
-    "${CLEAN_ENV[@]}" "$PYTHON" "$ROOT/scripts/local-embed.py" "${args[@]}" &
+    "${CLEAN_ENV[@]}" "$EMBED_PYTHON" "$ROOT/scripts/local-embed.py" "${args[@]}" &
   fi
   EMBED_PID=$!
   local deadline=$((SECONDS + HEALTH_TIMEOUT))
@@ -322,12 +367,12 @@ health_ok() {
   if [ -n "$HEALTH_CMD" ]; then
     sh -c "$HEALTH_CMD" >/dev/null 2>&1 || return 1
   else
-    curl -fsS --noproxy '*' --connect-timeout 2 --max-time 5 "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 || return 1
+    curl -fsS --noproxy '*' --connect-timeout 2 --max-time 5 "http://127.0.0.1:$PORT/healthz" | python3 -c 'import json,sys; v=json.load(sys.stdin); sys.exit(not (v.get("status")=="ok" and v.get("database")=="ok"))' >/dev/null 2>&1 || return 1
   fi
   if [ -n "$WORKER_HEALTH_CMD" ]; then
     sh -c "$WORKER_HEALTH_CMD" >/dev/null 2>&1 || return 1
   else
-    curl -fsS --noproxy '*' --connect-timeout 2 --max-time 5 "http://127.0.0.1:$WORKER_HEALTH_PORT/healthz" >/dev/null 2>&1 || return 1
+    curl -fsS --noproxy '*' --connect-timeout 2 --max-time 5 "http://127.0.0.1:$WORKER_HEALTH_PORT/healthz" | python3 -c 'import json,sys; v=json.load(sys.stdin); sys.exit(not (v.get("status")=="ok" and v.get("database")=="ok" and v.get("worker")==sys.argv[1]))' "$LOCAL_GPU_WORKER_ID" >/dev/null 2>&1 || return 1
   fi
   return 0
 }
@@ -336,7 +381,7 @@ start_stack() {
   local started
   started=$(date +%s%3N)
   ASR_PROVIDER="$BACKEND" ASR_BACKEND="$BACKEND" \
-  ASR_PYTHON="$PYTHON" ASR_SCRIPT="$ASR_RUNNER" ASR_DEVICE=cuda:0 ASR_DTYPE=float16 \
+  ASR_MODEL="$MODEL" ASR_PYTHON="$PYTHON" ASR_SCRIPT="$ASR_RUNNER" ASR_DEVICE=cuda:0 ASR_DTYPE="$DTYPE" \
   ASR_TIMEOUT=2h ASR_LOAD_TIMEOUT=5m ASR_WINDOW_TIMEOUT=5m \
   ASR_LOCK="$SHARED_GPU_LOCK" ASR_LOCK_TIMEOUT=10m \
   WORKER_HEALTH_PORT="$WORKER_HEALTH_PORT" \
@@ -438,7 +483,13 @@ if [ "$CYCLES" -eq 1 ]; then
   CYCLES_JSON=$(cycle_json 1 0)
   echo "Recording-MCP ready: http://127.0.0.1:$PORT"
   echo "profile: $PROFILE"
-  while true; do sleep 1; done
+  children=("$STACK_PID")
+  if [ -n "$EMBED_PID" ]; then children+=("$EMBED_PID"); fi
+  status=0
+  wait -n "${children[@]}" || status=$?
+  echo "local-gpu-up: service exited after readiness (status $status)" >&2
+  if [ "$status" -eq 0 ]; then status=1; fi
+  exit "$status"
 fi
 cycle=1
 while [ "$cycle" -le "$CYCLES" ]; do

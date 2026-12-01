@@ -9,7 +9,7 @@ import (
 
 	"recordingmcp/internal/contextbuild"
 	"recordingmcp/internal/memory"
-	"recordingmcp/internal/process"
+	"recordingmcp/internal/workerstatus"
 	"recordingmcp/internal/semantic"
 )
 
@@ -26,7 +26,7 @@ func TestCapabilitiesReportsGPUUnavailable(t *testing.T) {
 	svc, store := heartbeatEnv(t)
 	svc.ASRProvider = "qwen"
 	now := time.Now()
-	if err := process.WriteHeartbeat(context.Background(), store.DB(), process.Heartbeat{
+	if err := workerstatus.WriteHeartbeat(context.Background(), store.DB(), workerstatus.Heartbeat{
 		WorkerID: "w-gpu", PID: 7, Stages: []string{"ingest", "asr"}, ASRProvider: "qwen",
 		ASRAvailable: false, GPUName: "NVIDIA GeForce RTX 2070", VRAMTotalMB: 8192, VRAMFreeMB: 7000,
 		ASRDevice: "cuda:0", ASRDtype: "float16", ASRError: "gpu_unavailable: torch.cuda.is_available() is false",
@@ -78,7 +78,7 @@ func TestCapabilitiesUsesConsolidateHeartbeat(t *testing.T) {
 	svc, store := heartbeatEnv(t)
 	now := time.Now()
 	// Candidate generator enabled, but no consolidation generator or stage.
-	if err := process.WriteHeartbeat(context.Background(), store.DB(), process.Heartbeat{
+	if err := workerstatus.WriteHeartbeat(context.Background(), store.DB(), workerstatus.Heartbeat{
 		WorkerID: "w-gen", PID: 9, Stages: []string{"extract", "publish"},
 		GeneratorEnabled: true, ConsolidateEnabled: false, ConsolidateAvailable: false,
 	}, now); err != nil {
@@ -93,7 +93,7 @@ func TestCapabilitiesUsesConsolidateHeartbeat(t *testing.T) {
 	}
 
 	// Generator enabled but the stage is not claimed: still unavailable.
-	if err := process.WriteHeartbeat(context.Background(), store.DB(), process.Heartbeat{
+	if err := workerstatus.WriteHeartbeat(context.Background(), store.DB(), workerstatus.Heartbeat{
 		WorkerID: "w-gen", PID: 9, Stages: []string{"extract", "publish"},
 		GeneratorEnabled: true, ConsolidateEnabled: true, ConsolidateAvailable: false,
 	}, now); err != nil {
@@ -108,7 +108,7 @@ func TestCapabilitiesUsesConsolidateHeartbeat(t *testing.T) {
 	}
 
 	// A live worker with the stage and generator reports availability.
-	if err := process.WriteHeartbeat(context.Background(), store.DB(), process.Heartbeat{
+	if err := workerstatus.WriteHeartbeat(context.Background(), store.DB(), workerstatus.Heartbeat{
 		WorkerID: "w-consolidate", PID: 10, Stages: []string{"extract", "consolidate"},
 		ConsolidateEnabled: true, ConsolidateAvailable: true,
 	}, now); err != nil {
@@ -123,7 +123,7 @@ func TestCapabilitiesUsesConsolidateHeartbeat(t *testing.T) {
 	}
 
 	// A stale heartbeat no longer counts as a capable worker.
-	if err := process.WriteHeartbeat(context.Background(), store.DB(), process.Heartbeat{
+	if err := workerstatus.WriteHeartbeat(context.Background(), store.DB(), workerstatus.Heartbeat{
 		WorkerID: "w-consolidate", PID: 10, Stages: []string{"extract", "consolidate"},
 		ConsolidateEnabled: true, ConsolidateAvailable: true,
 	}, now.Add(-2*time.Minute)); err != nil {
@@ -141,7 +141,7 @@ func TestCapabilitiesUsesConsolidateHeartbeat(t *testing.T) {
 func TestCapabilitiesHealthyLocalWorker(t *testing.T) {
 	svc, store := heartbeatEnv(t)
 	svc.ASRProvider = "qwen"
-	if err := process.WriteHeartbeat(context.Background(), store.DB(), process.Heartbeat{
+	if err := workerstatus.WriteHeartbeat(context.Background(), store.DB(), workerstatus.Heartbeat{
 		WorkerID: "w-ok", PID: 8, Stages: []string{"asr"}, ASRProvider: "qwen", ASRAvailable: true,
 		GPUName: "NVIDIA GeForce RTX 2070", VRAMTotalMB: 8192, VRAMFreeMB: 7000,
 		ASRDevice: "cuda:0", ASRDtype: "float16",

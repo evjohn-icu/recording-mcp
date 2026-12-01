@@ -12,7 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"recordingmcp/internal/migrations"
-	"recordingmcp/internal/process"
+	"recordingmcp/internal/workerstatus"
 )
 
 func TestWorkerHealthHandler(t *testing.T) {
@@ -25,7 +25,7 @@ func TestWorkerHealthHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if err := process.WriteHeartbeat(context.Background(), db, process.Heartbeat{WorkerID: "w1", PID: 1, Stages: []string{"asr"}}, now); err != nil {
+	if err := workerstatus.WriteHeartbeat(context.Background(), db, workerstatus.Heartbeat{WorkerID: "w1", PID: 1, Stages: []string{"asr"}}, now); err != nil {
 		t.Fatal(err)
 	}
 	handler := workerHealthHandler(db, "w1")
@@ -38,7 +38,7 @@ func TestWorkerHealthHandler(t *testing.T) {
 
 	// A heartbeat older than the 90s window must report degraded.
 	old := time.Now().Add(-2 * time.Minute)
-	if err := process.WriteHeartbeat(context.Background(), db, process.Heartbeat{WorkerID: "w1", PID: 1}, old); err != nil {
+	if err := workerstatus.WriteHeartbeat(context.Background(), db, workerstatus.Heartbeat{WorkerID: "w1", PID: 1}, old); err != nil {
 		t.Fatal(err)
 	}
 	rec = httptest.NewRecorder()

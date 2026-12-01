@@ -2,11 +2,12 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
+	"recordingmcp/internal/workerstatus"
 )
 
 // ProcessingPhase is one user-facing step of the ingest pipeline. The UI shows
@@ -28,7 +29,7 @@ type ProcessingPhase struct {
 type ProcessingSnapshot struct {
 	Status           memory.ProcessingStatus `json:"status"`
 	Jobs             []*process.Job          `json:"jobs"`
-	Workers          []process.Heartbeat     `json:"workers"`
+	Workers          []workerstatus.Heartbeat     `json:"workers"`
 	GeneratorEnabled bool                    `json:"generator_enabled"`
 	Phases           []ProcessingPhase       `json:"phases"`
 	CurrentStage     string                  `json:"current_stage"`
@@ -38,10 +39,10 @@ type ProcessingSnapshot struct {
 }
 
 // phaseOrder is the fixed pipeline order; "index" is the embed stage.
-var phaseOrder = []string{"ingest", "asr", "extract", "publish", "index"}
+var phaseOrder = []string{jobproto.StageIngest, jobproto.StageASR, jobproto.StageExtract, jobproto.StagePublish, "index"}
 
 func phaseForStage(stage string) string {
-	if stage == "embed" {
+	if stage == jobproto.StageEmbed {
 		return "index"
 	}
 	return stage
@@ -78,12 +79,12 @@ func (s *Service) ProcessingSnapshot(ctx context.Context, conversationID string)
 		jobs = []*process.Job{}
 	}
 	now := time.Now()
-	workers, err := process.ReadHeartbeats(ctx, s.Store.DB(), now, 30*time.Second)
+	workers, err := workerstatus.ReadHeartbeats(ctx, s.Store.DB(), now, 30*time.Second)
 	if err != nil {
 		return ProcessingSnapshot{}, err
 	}
 	if workers == nil {
-		workers = []process.Heartbeat{}
+		workers = []workerstatus.Heartbeat{}
 	}
 	out := ProcessingSnapshot{
 		Status: status, Jobs: jobs, Workers: workers,
@@ -105,7 +106,7 @@ func (s *Service) ProcessingSnapshot(ctx context.Context, conversationID string)
 	// The job list is capped, so derive phases from a per-stage lookup. With
 	// hundreds of extract/embed rows the newest 100 entries can omit ingest and
 	// asr entirely, which would leave the UI stuck on a pending phase.
-	stageJobs, err := process.LatestByStage(ctx, s.Store.DB(), conversationID, []string{"ingest", "asr", "extract", "publish", "embed"})
+	stageJobs, err := process.LatestByStage(ctx, s.Store.DB(), conversationID, []string{jobproto.StageIngest, jobproto.StageASR, jobproto.StageExtract, jobproto.StagePublish, jobproto.StageEmbed})
 	if err != nil {
 		return ProcessingSnapshot{}, err
 	}
@@ -136,7 +137,7 @@ func (s *Service) ProcessingSnapshot(ctx context.Context, conversationID string)
 		} else if i > 0 {
 			previous := phases[i-1].State
 			switch name {
-			case "publish":
+			case jobproto.StagePublish:
 				if previous == "done" {
 					phase.State = "skipped"
 				}
@@ -166,36 +167,5 @@ func (s *Service) ProcessingSnapshot(ctx context.Context, conversationID string)
 // is still current. Extract jobs snapshot an attachment, later stages snapshot
 // the conversation itself.
 func (s *Service) RetryProcessing(ctx context.Context, conversationID, jobID string, expectedAttempt int, requestID string) (*process.Job, error) {
-	job, err := process.Get(ctx, s.Store.DB(), jobID)
-	if err != nil {
-		return nil, err
-	}
-	var payload struct {
-		ConversationID string `json:"conversation_id"`
-	}
-	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
-		return nil, err
-	}
-	if payload.ConversationID != "" && payload.ConversationID != conversationID {
-		return nil, process.ErrStaleSource
-	}
-	if job.Stage == "extract" {
-		var active int
-		if err := s.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM source_attachments WHERE id=? AND conversation_id=? AND active=1`, job.InputSnapshotID, conversationID).Scan(&active); err != nil {
-			return nil, err
-		}
-		if active != 1 {
-			return nil, process.ErrStaleSource
-		}
-	} else if job.InputSnapshotID != conversationID {
-		return nil, process.ErrStaleSource
-	}
-	var exists int
-	if err := s.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM conversations WHERE id=? AND recording_id IS NOT NULL`, conversationID).Scan(&exists); err != nil {
-		return nil, err
-	}
-	if exists != 1 {
-		return nil, process.ErrStaleSource
-	}
-	return process.RetryFailedForConversation(ctx, s.Store.DB(), conversationID, jobID, expectedAttempt, requestID, time.Now())
+	return s.Store.RetryFailedForConversation(ctx, conversationID, jobID, expectedAttempt, requestID, time.Now())
 }

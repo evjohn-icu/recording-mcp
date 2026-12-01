@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,6 +56,9 @@ func inspectProfile(ctx context.Context, db *sql.DB, name, profileRoot string) (
 	if err := foreignKeyCheck(ctx, db, name); err != nil {
 		return ProfileEntry{}, err
 	}
+	if err := checkEventDatabase(ctx, name, profileRoot); err != nil {
+		return ProfileEntry{}, err
+	}
 	version, err := schemaVersion(ctx, db)
 	if err != nil {
 		return ProfileEntry{}, err
@@ -64,6 +68,48 @@ func inspectProfile(ctx context.Context, db *sql.DB, name, profileRoot string) (
 		return ProfileEntry{}, err
 	}
 	return ProfileEntry{ID: name, Schema: version, Audio: audio}, nil
+}
+
+// Check a private copy so SQLite can rebuild the WAL index without opening
+// or creating sidecars in the source directory, even on a read-only mount.
+func checkEventDatabase(ctx context.Context, name, profileRoot string) error {
+	plane := filepath.Join(profileRoot, "plane")
+	info, err := os.Lstat(plane)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	label := name + "/plane/events.db"
+	if err != nil || !info.IsDir() {
+		return newError(CodeIntegrityFailed, "profile %s: plane is not an accessible directory", label)
+	}
+	source := filepath.Join(plane, "events.db")
+	if _, err := os.Lstat(source); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return newError(CodeIntegrityFailed, "profile %s: %v", label, err)
+	}
+	dir, err := os.MkdirTemp("", "backup-events-")
+	if err != nil {
+		return fmt.Errorf("backup: create event database staging: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	target := filepath.Join(dir, "events.db")
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := copyIfExists(source+suffix, target+suffix); err != nil {
+			return newError(CodeIntegrityFailed, "profile %s: %v", label, err)
+		}
+	}
+	dsn := url.URL{Scheme: "file", Path: target, RawQuery: "_pragma=busy_timeout(5000)"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return newError(CodeIntegrityFailed, "profile %s: %v", label, err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return newError(CodeIntegrityFailed, "profile %s: event WAL replay failed", label)
+	}
+	return integrityCheck(ctx, db, label)
 }
 
 // audioReferenceError reports the first profile whose managed audio references

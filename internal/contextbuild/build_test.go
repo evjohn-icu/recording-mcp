@@ -13,7 +13,7 @@ import (
 
 	"recordingmcp/internal/asrinput"
 	"recordingmcp/internal/memory"
-	"recordingmcp/internal/pipeline"
+	"recordingmcp/internal/memorylink"
 	"recordingmcp/internal/semantic"
 )
 
@@ -105,11 +105,11 @@ func (f *fixture) markStaleNote(noteID, conversationID string) {
  VALUES('note',?,?,1,'superseded by newer transcript',NULL)`, noteID, conversationID)
 }
 
-// topicLink inserts a real link through pipeline and optionally reviews it.
-// action is "" (leave proposed), pipeline.ReviewConfirm or pipeline.ReviewReject.
+// topicLink inserts a link and optionally reviews it.
+// action is "" (leave proposed), memorylink.ReviewConfirm or memorylink.ReviewReject.
 func (f *fixture) topicLink(from, to, relation string, evidenceTurnIDs []string, action string) {
 	f.t.Helper()
-	proposals := []pipeline.LinkProposal{{
+	proposals := []memorylink.LinkProposal{{
 		Kind:            "topic_link",
 		FromTopicID:     from,
 		ToTopicID:       to,
@@ -118,21 +118,21 @@ func (f *fixture) topicLink(from, to, relation string, evidenceTurnIDs []string,
 		EvidenceTurnIDs: evidenceTurnIDs,
 		Confidence:      0.5,
 	}}
-	validated, err := pipeline.ValidateTopicLinks(context.Background(), f.db, proposals)
+	validated, err := memorylink.ValidateTopicLinks(context.Background(), f.db, proposals)
 	if err != nil {
 		f.t.Fatalf("ValidateTopicLinks: %v", err)
 	}
-	if validated[0].Status != "validated" {
+	if validated[0].Status != memorylink.LinkStatusValidated {
 		f.t.Fatalf("link rejected: %s", validated[0].RejectionReason)
 	}
-	inserted, err := pipeline.InsertLinks(context.Background(), f.db, "test-model", validated, time.UnixMilli(1_700_000_000_000))
+	inserted, err := memorylink.InsertLinks(context.Background(), f.db, "test-model", validated, time.UnixMilli(1_700_000_000_000))
 	if err != nil {
 		f.t.Fatalf("InsertLinks: %v", err)
 	}
 	if action == "" {
 		return
 	}
-	if _, err := pipeline.ReviewLink(context.Background(), f.db, inserted[0].ID, action); err != nil {
+	if _, err := memorylink.ReviewLink(context.Background(), f.db, inserted[0].ID, action); err != nil {
 		f.t.Fatalf("ReviewLink(%s): %v", action, err)
 	}
 }
@@ -368,7 +368,7 @@ func TestBuildContextConfirmedRelationEnablesIndirectDiscovery(t *testing.T) {
 	f.topicConversation("topic:b", "conv:b")
 	f.note("n:a", "conv:a", "observation", "alpha rollout decision", []string{"topic:a"}, []string{"t:a"})
 	f.note("n:b", "conv:b", "observation", "beta rollout decision", []string{"topic:b"}, []string{"t:b"})
-	f.topicLink("topic:a", "topic:b", "follow_up", []string{"t:a"}, pipeline.ReviewConfirm)
+	f.topicLink("topic:a", "topic:b", "follow_up", []string{"t:a"}, memorylink.ReviewConfirm)
 
 	pkg := f.build(nil, Request{Query: "alpha"})
 
@@ -452,7 +452,7 @@ func TestBuildContextRejectedRelationIgnored(t *testing.T) {
 	f.topicConversation("topic:b", "conv:b")
 	f.note("n:a", "conv:a", "observation", "alpha rollout decision", []string{"topic:a"}, []string{"t:a"})
 	f.note("n:b", "conv:b", "observation", "beta rollout decision", []string{"topic:b"}, []string{"t:b"})
-	f.topicLink("topic:a", "topic:b", "follow_up", []string{"t:a"}, pipeline.ReviewReject)
+	f.topicLink("topic:a", "topic:b", "follow_up", []string{"t:a"}, memorylink.ReviewReject)
 
 	pkg := f.build(nil, Request{Query: "alpha"})
 
@@ -928,7 +928,7 @@ func TestBuildContextLinkExpansionCannotEscapeConversationScope(t *testing.T) {
 	f.topic("topic:b", "Beta topic")
 	f.note("n:a", "conv:a", "observation", "alpha rollout decision", []string{"topic:a"}, []string{"t:a"})
 	f.note("n:b", "conv:b", "observation", "beta rollout decision", []string{"topic:b"}, []string{"t:b"})
-	f.topicLink("topic:a", "topic:b", "follow_up", []string{"t:a"}, pipeline.ReviewConfirm)
+	f.topicLink("topic:a", "topic:b", "follow_up", []string{"t:a"}, memorylink.ReviewConfirm)
 
 	scoped := f.build(nil, Request{Query: "alpha", ConversationID: "conv:a"})
 	if !containsString(itemIDs(scoped.Items), "n:a") {
@@ -958,7 +958,7 @@ func TestBuildContextLinkExpansionCannotEscapeTimeScope(t *testing.T) {
 	f.topic("topic:b", "Beta topic")
 	f.note("n:a", "conv:a", "observation", "alpha rollout decision", []string{"topic:a"}, []string{"t:a"})
 	f.note("n:b", "conv:b", "observation", "beta rollout decision", []string{"topic:b"}, []string{"t:b"})
-	f.topicLink("topic:a", "topic:b", "follow_up", []string{"t:a"}, pipeline.ReviewConfirm)
+	f.topicLink("topic:a", "topic:b", "follow_up", []string{"t:a"}, memorylink.ReviewConfirm)
 
 	after := mustTime(t, "2026-02-01T00:00:00Z")
 	scoped := f.build(nil, Request{Query: "alpha", StartedAfter: after})
@@ -1049,7 +1049,7 @@ func TestBuildContextStaleHistoricalEvidenceNeverAppears(t *testing.T) {
 	f.note("n:a", report.ConversationID, "observation", "alpha current note", []string{"topic:a"}, []string{"t:cur-ev"})
 	f.note("n:stale", report.ConversationID, "observation", "alpha stale note", []string{"topic:b"}, []string{v1Turn})
 	f.markNoteSourced("n:stale", report.ConversationID, v1Attachment)
-	f.topicLink("topic:a", "topic:b", "follow_up", []string{v1Turn}, pipeline.ReviewConfirm)
+	f.topicLink("topic:a", "topic:b", "follow_up", []string{v1Turn}, memorylink.ReviewConfirm)
 
 	// Before the supersede both the note and its link are current.
 	control := f.build(nil, Request{Query: "alpha"})
@@ -1115,7 +1115,7 @@ func TestBuildContextConfirmedLinkStopsAfterEvidenceSuperseded(t *testing.T) {
 	f.topic("topic:b", "Beta topic")
 	f.note("n:a", report.ConversationID, "observation", "alpha rollout decision", []string{"topic:a"}, []string{v1Turn})
 	f.note("n:b", "conv:linked", "observation", "beta followup decision", []string{"topic:b"}, []string{"t:bev"})
-	f.topicLink("topic:a", "topic:b", "follow_up", []string{v1Turn}, pipeline.ReviewConfirm)
+	f.topicLink("topic:a", "topic:b", "follow_up", []string{v1Turn}, memorylink.ReviewConfirm)
 
 	control := f.build(nil, Request{Query: "alpha rollout"})
 	if !containsString(itemIDs(control.Items), "n:b") {

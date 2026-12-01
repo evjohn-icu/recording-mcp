@@ -20,8 +20,8 @@ import (
 	"time"
 
 	"recordingmcp/internal/app"
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/audioanalysis"
-	"recordingmcp/internal/cloudsync"
 	"recordingmcp/internal/consolidate"
 	"recordingmcp/internal/contextbrief"
 	"recordingmcp/internal/contextbuild"
@@ -121,20 +121,20 @@ func main() {
 	profilePasswordEnv := flag.String("profile-password-env", profile.DefaultPasswordEnv, "environment variable holding the selected profile password")
 	addr := flag.String("addr", "127.0.0.1:8788", "listen address (loopback by default)")
 	containerBind := flag.Bool("container-bind", false, "allow binding 0.0.0.0/:: inside a container; the host side stays loopback")
-	asrProvider := flag.String("asr-provider", "off", "ASR provider for uploads: off|fixture|doubao|ark|qwen|local")
+	asrProvider := flag.String("asr-provider", "off", "ASR provider for uploads: off|fixture|doubao|ark|qwen|whisper|local")
 	asrKeyEnv := flag.String("asr-key-env", "VOLC_API_KEY", "environment variable holding the doubao ASR API key")
 	asrEndpoint := flag.String("asr-endpoint", "", "doubao ASR endpoint override")
 	asrResourceID := flag.String("asr-resource-id", "", "doubao ASR resource id")
-	asrModel := flag.String("asr-model", "", "ASR model identifier; local backends default to Edge0/ARK-ASR-0.6B or Qwen/Qwen3-ASR-1.7B")
+	asrModel := flag.String("asr-model", "", "ASR model identifier; Whisper accepts large-v3 (default), turbo, a pinned repository or local directory")
 	asrRevision := flag.String("asr-revision", "", "Hugging Face revision for local ASR; empty pins the verified snapshot of the built-in model")
 	asrSegmentMS := flag.Int64("asr-segment-ms", 300000, "doubao window length in milliseconds")
 	asrOverlapMS := flag.Int64("asr-overlap-ms", 2000, "ASR window overlap in milliseconds")
 	asrConcurrency := flag.Int("asr-concurrency", 2, "maximum concurrent doubao recognition sessions")
 	fixtureWindowMS := flag.Int64("fixture-window-ms", 5000, "fixture transcriber window length in milliseconds")
-	asrBackend := flag.String("asr-backend", "ark", "local ASR model family when --asr-provider local: ark|qwen")
-	asrPython := flag.String("asr-python", "", "Python interpreter for local ASR; empty auto-detects ./.venv-asr/bin/python, then python3")
+	asrBackend := flag.String("asr-backend", "ark", "local ASR model family when --asr-provider local: ark|qwen|whisper")
+	asrPython := flag.String("asr-python", "", "Python interpreter for local ASR; prefers .venv-whisper for Whisper, .venv-asr for ARK/Qwen, then python3")
 	asrScript := flag.String("asr-script", "scripts/local-asr.py", "offline ASR runner script")
-	asrDtype := flag.String("asr-dtype", "float16", "local ASR compute dtype (float16 only)")
+	asrDtype := flag.String("asr-dtype", "float16", "local ASR compute dtype: float16; Whisper also accepts int8_float16")
 	asrDevice := flag.String("asr-device", "cuda:0", "local ASR device, e.g. cuda:0 or cpu")
 	asrLanguage := flag.String("asr-language", "", "optional local ASR language hint, e.g. Chinese")
 	asrWindowMS := flag.Int64("asr-window-ms", 30000, "local ASR window length in milliseconds")
@@ -218,7 +218,7 @@ func main() {
 	if err := validateListenAddress(*addr, *containerBind); err != nil {
 		log.Fatal(err)
 	}
-	transcriber, asrInitErr := cloudsync.SelectTranscriber(cloudsync.TranscriberConfig{
+	transcriber, asrInitErr := asrprovider.SelectTranscriber(asrprovider.TranscriberConfig{
 		Provider: *asrProvider, KeyEnv: *asrKeyEnv, Endpoint: *asrEndpoint,
 		ResourceID: *asrResourceID, Model: *asrModel, Revision: *asrRevision,
 		SegmentMS: *asrSegmentMS, OverlapMS: *asrOverlapMS, Concurrency: *asrConcurrency,
@@ -229,7 +229,7 @@ func main() {
 	})
 	asrInitMessage := ""
 	if asrInitErr != nil {
-		if !cloudsync.IsLocalProvider(*asrProvider) {
+		if !asrprovider.IsLocalProvider(*asrProvider) {
 			log.Fatal(asrInitErr)
 		}
 		log.Printf("context-web: ASR unavailable: %v", asrInitErr)
@@ -309,10 +309,6 @@ func main() {
 				svc.AudioConfig = audioCfg
 				svc.AudioRuns = audioanalysis.NewStore(store.DB())
 			}
-			if audioCfg != nil {
-				svc.AudioConfig = audioCfg
-				svc.AudioRuns = audioanalysis.NewStore(store.DB())
-			}
 			if admissionPolicy != nil {
 				svc.CandidateAssessor = contextbuild.DecisionCandidateAssessor{Engine: &decision.SystemOneClient{Endpoint: strings.TrimSpace(*sufficiencyURL), Model: *sufficiencyModel}}
 			}
@@ -336,7 +332,7 @@ func main() {
 			}
 			timeSvc := &app.TimeService{Store: store, Events: events}
 			worldlineSvc := &app.WorldlineService{Time: timeSvc, DecisionEngine: worldlineEngine}
-			if retriever != nil && !strings.HasPrefix(retriever.Describe(), "hash-ngram-v1/") {
+			if semantic.SupportsModelRecall(retriever) {
 				worldlineSvc.Semantic = retriever
 			}
 			return web.New(web.Config{
@@ -426,7 +422,12 @@ func main() {
 		log.Fatal(err)
 	}
 	defer store.Close()
-	events, err := plane.Open(planePath)
+	var events *plane.Service
+	if selectedProfile != "" {
+		events, err = plane.Open(planePath)
+	} else {
+		events, err = plane.OpenLegacy(context.Background(), *dbPath, app.New(store, nil, nil, "").RetainedLegacyEvents)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -496,7 +497,7 @@ func main() {
 	}
 	timeSvc := &app.TimeService{Store: store, Events: events}
 	worldlineSvc := &app.WorldlineService{Time: timeSvc, DecisionEngine: worldlineEngine}
-	if retriever != nil && !strings.HasPrefix(retriever.Describe(), "hash-ngram-v1/") {
+	if semantic.SupportsModelRecall(retriever) {
 		worldlineSvc.Semantic = retriever
 	}
 	server, err := web.New(web.Config{
@@ -560,5 +561,5 @@ func main() {
 	}
 }
 
-// (ASR selection lives in internal/cloudsync.SelectTranscriber so the web
-// process and the worker accept exactly the same providers.)
+// ASR selection lives in internal/asrprovider so the web process and worker
+// accept exactly the same providers.

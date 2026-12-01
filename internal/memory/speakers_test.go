@@ -86,6 +86,9 @@ func TestSpeakerBindingLifecycle(t *testing.T) {
 	ctx := context.Background()
 	s := openSpeakerStore(t)
 	seedRecording(t, s, "conv-1", "rec-1")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-1", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1", "SPK_00", "att-1")
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t2", "SPK_00", "att-1")
 
 	b, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_00", "rev-1", []string{"t1", "t2"}, "model-x")
 	if err != nil {
@@ -146,6 +149,8 @@ func TestSpeakerBindingRejectKeepsProjectionEmpty(t *testing.T) {
 	ctx := context.Background()
 	s := openSpeakerStore(t)
 	seedRecording(t, s, "conv-1", "rec-1")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-1", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1", "SPK_01", "att-1")
 
 	b, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_01", "rev-1", []string{"t1"}, "model-x")
 	if err != nil {
@@ -183,8 +188,10 @@ func TestSpeakerBindingRevokeClearsProjection(t *testing.T) {
 	ctx := context.Background()
 	s := openSpeakerStore(t)
 	seedRecording(t, s, "conv-1", "rec-1")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-1", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1", "SPK_02", "att-1")
 
-	b, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_02", "rev-1", nil, "model-x")
+	b, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_02", "rev-1", []string{"t1"}, "model-x")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,6 +238,10 @@ func TestSpeakerBindingScopedToRecording(t *testing.T) {
 	s := openSpeakerStore(t)
 	seedRecording(t, s, "conv-1", "rec-1")
 	seedRecording(t, s, "conv-2", "rec-2")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-1", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1", "SPK_00", "att-1")
+	seedSpeakerAttachment(t, s, "conv-2", "rec-2", "att-2", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-2", "rec-2", "t9", "SPK_00", "att-2")
 
 	first, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_00", "rev-1", []string{"t1"}, "model-x")
 	if err != nil {
@@ -277,11 +288,20 @@ func TestSpeakerBindingReproposeRefreshesAndIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	s := openSpeakerStore(t)
 	seedRecording(t, s, "conv-1", "rec-1")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-1", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1", "SPK_03", "att-1")
 
 	first, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_03", "rev-1", []string{"t1"}, "model-x")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The draft survives a revision replacement: the new claim must cite the
+	// new revision's evidence, and the refreshed draft keeps its id. Only one
+	// attachment per segment stays active, so rev-1 is superseded first.
+	mustExec(t, s, `UPDATE source_attachments SET active=0 WHERE id='att-1'`)
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-2", "seg-a", "rev-2", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t2", "SPK_03", "att-2")
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t3", "SPK_03", "att-2")
 	again, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_03", "rev-2", []string{"t2", "t3"}, "model-y")
 	if err != nil {
 		t.Fatal(err)
@@ -311,6 +331,8 @@ func TestSpeakerBindingReviewTransitions(t *testing.T) {
 	ctx := context.Background()
 	s := openSpeakerStore(t)
 	seedRecording(t, s, "conv-1", "rec-1")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-1", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1", "SPK_04", "att-1")
 
 	if _, err := s.ConfirmSpeakerBinding(ctx, "sb:missing", "person:alice", "reviewer-a"); err == nil {
 		t.Fatal("confirming an unknown binding succeeded")
@@ -373,6 +395,8 @@ func TestSpeakerBindingRevisionScopedIdentity(t *testing.T) {
 	ctx := context.Background()
 	s := openSpeakerStore(t)
 	seedRecording(t, s, "conv-1", "rec-1")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-1", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1", "speaker_0", "att-1")
 
 	v1, err := s.ProposeSpeakerBinding(ctx, "rec-1", "speaker_0", "rev-1", []string{"t1"}, "model-x")
 	if err != nil {
@@ -398,7 +422,11 @@ func TestSpeakerBindingRevisionScopedIdentity(t *testing.T) {
 	}
 
 	// rev-2 reuses the label for a different person: a new claim, not a
-	// mutation of the rev-1 verdict.
+	// mutation of the rev-1 verdict. The rev-1 attachment is superseded first,
+	// mirroring a real rerun (one active attachment per segment).
+	mustExec(t, s, `UPDATE source_attachments SET active=0 WHERE id='att-1'`)
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-2", "seg-a", "rev-2", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t9", "speaker_0", "att-2")
 	v2, err := s.ProposeSpeakerBinding(ctx, "rec-1", "speaker_0", "rev-2", []string{"t9"}, "model-x")
 	if err != nil {
 		t.Fatal(err)
@@ -435,6 +463,8 @@ func TestSpeakerBindingReproposeAfterRevokeAndReject(t *testing.T) {
 	ctx := context.Background()
 	s := openSpeakerStore(t)
 	seedRecording(t, s, "conv-1", "rec-1")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-1", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1", "speaker_0", "att-1")
 
 	v1, err := s.ProposeSpeakerBinding(ctx, "rec-1", "speaker_0", "rev-1", []string{"t1"}, "model-x")
 	if err != nil {
@@ -446,7 +476,11 @@ func TestSpeakerBindingReproposeAfterRevokeAndReject(t *testing.T) {
 	if _, err := s.RevokeSpeakerBinding(ctx, v1.ID, "reviewer-a", "wrong person"); err != nil {
 		t.Fatal(err)
 	}
-	// Re-propose after revoke: a new claim on new evidence/revision.
+	// Re-propose after revoke: a new claim on new evidence/revision. The rev-1
+	// attachment is superseded first (one active attachment per segment).
+	mustExec(t, s, `UPDATE source_attachments SET active=0 WHERE id='att-1'`)
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-2", "seg-a", "rev-2", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t2", "speaker_0", "att-2")
 	v2, err := s.ProposeSpeakerBinding(ctx, "rec-1", "speaker_0", "rev-2", []string{"t2"}, "model-x")
 	if err != nil {
 		t.Fatal(err)
@@ -473,7 +507,12 @@ func TestSpeakerBindingReproposeAfterRevokeAndReject(t *testing.T) {
 	}
 
 	// Documented reject policy: the rejected row is immutable history and a
-	// later claim with fresh evidence creates the next version.
+	// later claim with fresh evidence creates the next version. The recording
+	// moves on to a rev-3 attachment for the new claims.
+	mustExec(t, s, `UPDATE source_attachments SET active=0 WHERE id='att-2'`)
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-3", "seg-a", "rev-3", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t3", "speaker_0", "att-3")
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t4", "speaker_0", "att-3")
 	v3, err := s.ProposeSpeakerBinding(ctx, "rec-1", "speaker_0", "rev-3", []string{"t3"}, "model-x")
 	if err != nil {
 		t.Fatal(err)
@@ -505,9 +544,15 @@ func TestListSpeakerBindingsOrderAndFilter(t *testing.T) {
 	s := openSpeakerStore(t)
 	seedRecording(t, s, "conv-1", "rec-1")
 	seedRecording(t, s, "conv-2", "rec-2")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-1", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1", "speaker_1", "att-1")
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t2", "speaker_0", "att-1")
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t3", "speaker_0", "att-1")
+	seedSpeakerAttachment(t, s, "conv-2", "rec-2", "att-2", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-2", "rec-2", "t-r2", "speaker_0", "att-2")
 
 	// A binding on another recording must not appear in rec-1's list.
-	if _, err := s.ProposeSpeakerBinding(ctx, "rec-2", "speaker_0", "rev-1", nil, "model-x"); err != nil {
+	if _, err := s.ProposeSpeakerBinding(ctx, "rec-2", "speaker_0", "rev-1", []string{"t-r2"}, "model-x"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -575,5 +620,131 @@ func TestListSpeakerBindingsOrderAndFilter(t *testing.T) {
 	}
 	if len(other) != 1 || other[0].RecordingID != "rec-2" {
 		t.Fatalf("rec-2 list = %+v, want its own single binding", other)
+	}
+}
+
+// seedSpeakerAttachment inserts one source attachment for a recording so
+// evidence rules can resolve which transcript revision a turn belongs to.
+func seedSpeakerAttachment(t *testing.T, s *Store, conversationID, recordingID, attachmentID, segmentID, revision string, active int) {
+	t.Helper()
+	mustExec(t, s, `INSERT INTO source_attachments(id, conversation_id, recording_id, segment_index, segment_id, transcript_revision, source_json, result_json, content_sha256, active)
+		VALUES(?,?,?,?,?,?,'{}','{}','sha',?)`, attachmentID, conversationID, recordingID, 0, segmentID, revision, active)
+}
+
+// seedSpeakerTurn inserts one labeled turn row and maps it onto the given
+// attachments, mirroring what ingestion writes for a transcript segment.
+func seedSpeakerTurn(t *testing.T, s *Store, conversationID, recordingID, turnID, label string, attachmentIDs ...string) {
+	t.Helper()
+	mustExec(t, s, `INSERT INTO turns(id, conversation_id, recording_id, segment_index, global_start_ms, global_end_ms, speaker_scoped_id, speaker_entity_id, content, source_sha256, transcript_version, original_turn_id, turn_json)
+		VALUES(?,?,?,0,1000,2000,?,NULL,'证据原话','sha','v1',?,'{}')`, turnID, conversationID, recordingID, label, turnID+"-orig")
+	for _, attachmentID := range attachmentIDs {
+		mustExec(t, s, `INSERT INTO attachment_turns(attachment_id, turn_id) VALUES(?,?)`, attachmentID, turnID)
+	}
+}
+
+// TestSpeakerBindingEvidenceMustBeInActiveRevision pins the store-level
+// evidence invariants every write entrypoint inherits (MCP and HTTP both go
+// through the same transaction): a proposal must cite non-empty evidence from
+// the recording's active transcript revision, a rejected proposal writes no
+// row, and reviewing a binding whose evidence was superseded fails inside the
+// store transaction instead of confirming a stale identity. Fresh-revision
+// evidence keeps the whole lifecycle working.
+func TestSpeakerBindingEvidenceMustBeInActiveRevision(t *testing.T) {
+	ctx := context.Background()
+	s := openSpeakerStore(t)
+	seedRecording(t, s, "conv-1", "rec-1")
+	seedRecording(t, s, "conv-2", "rec-2")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-1", "seg-a", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1", "SPK_00", "att-1")
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t2", "SPK_00", "att-1")
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t3", "SPK_01", "att-1")
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-0", "seg-old", "rev-0", 0)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t0", "SPK_01", "att-0")
+	seedSpeakerAttachment(t, s, "conv-2", "rec-2", "att-r2", "seg-b", "rev-1", 1)
+	seedSpeakerTurn(t, s, "conv-2", "rec-2", "t-other", "SPK_00", "att-r2")
+
+	// No evidence: a proposal without cited turns is refused.
+	if _, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_00", "rev-1", nil, "model-x"); err == nil {
+		t.Fatal("proposal without evidence was accepted")
+	}
+	// Cross-recording evidence: the turn exists but belongs to another
+	// recording, so it cannot support this recording's label.
+	if _, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_00", "rev-1", []string{"t-other"}, "model-x"); err == nil {
+		t.Fatal("proposal with evidence from another recording was accepted")
+	}
+	// Superseded evidence: the cited turn only lives on an inactive attachment.
+	if _, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_01", "rev-1", []string{"t0"}, "model-x"); err == nil {
+		t.Fatal("proposal with superseded-revision evidence was accepted")
+	}
+	// Unknown turn ids are not evidence either.
+	if _, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_00", "rev-1", []string{"turn:missing"}, "model-x"); err == nil {
+		t.Fatal("proposal with unknown evidence turn was accepted")
+	}
+	bindings, err := s.ListSpeakerBindings(ctx, "rec-1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bindings) != 0 {
+		t.Fatalf("rejected proposals wrote rows: %+v", bindings)
+	}
+
+	// Evidence cited for the wrong label is refused too: each cited turn must
+	// belong to the proposed speaker label.
+	if _, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_01", "rev-1", []string{"t1"}, "model-x"); err == nil {
+		t.Fatal("proposal with another label's evidence was accepted")
+	}
+
+	// Legal evidence keeps the lifecycle working.
+	draft, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_00", "rev-1", []string{"t1", "t2"}, "model-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if draft.Status != "proposed" || draft.Version != 1 || draft.TranscriptRevision != "rev-1" {
+		t.Fatalf("proposal = %+v", draft)
+	}
+
+	// Supersede rev-1 with a corrected rev-2: the binding's evidence is now
+	// stale, so confirming or rejecting it must fail and leave the row
+	// untouched instead of confirming a stale identity.
+	mustExec(t, s, `UPDATE source_attachments SET active=0 WHERE id='att-1'`)
+	seedSpeakerAttachment(t, s, "conv-1", "rec-1", "att-2", "seg-a", "rev-2", 1)
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t1r2", "SPK_00", "att-2")
+	seedSpeakerTurn(t, s, "conv-1", "rec-1", "t2r2", "SPK_00", "att-2")
+	if _, err := s.ConfirmSpeakerBinding(ctx, draft.ID, "person:alice", "reviewer-a"); err == nil {
+		t.Fatal("confirm accepted a binding whose evidence was superseded")
+	}
+	if _, err := s.RejectSpeakerBinding(ctx, draft.ID, "reviewer-a", ""); err == nil {
+		t.Fatal("reject accepted a binding whose evidence was superseded")
+	}
+	if got := loadSpeakerBinding(t, s, draft.ID); got.Status != "proposed" || got.PersonID != "" {
+		t.Fatalf("stale review mutated the row: %+v", got)
+	}
+
+	// Refreshing the still-proposed draft with stale evidence is refused as
+	// well; fresh rev-2 evidence refreshes the draft in place and the flow
+	// resumes.
+	if _, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_00", "rev-2", []string{"t1"}, "model-x"); err == nil {
+		t.Fatal("draft refresh with superseded evidence was accepted")
+	}
+	refreshed, err := s.ProposeSpeakerBinding(ctx, "rec-1", "SPK_00", "rev-2", []string{"t1r2", "t2r2"}, "model-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.ID != draft.ID || refreshed.TranscriptRevision != "rev-2" {
+		t.Fatalf("draft refresh = %+v, want same row moved to rev-2", refreshed)
+	}
+	confirmed, err := s.ConfirmSpeakerBinding(ctx, refreshed.ID, "person:alice", "reviewer-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if confirmed.Status != "confirmed" || confirmed.PersonID != "person:alice" {
+		t.Fatalf("confirmation = %+v", confirmed)
+	}
+	proj, err := s.SpeakerProjection(ctx, "rec-1", "rev-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proj) != 1 || proj["SPK_00"] != "person:alice" {
+		t.Fatalf("rev-2 projection = %v, want SPK_00 -> person:alice", proj)
 	}
 }

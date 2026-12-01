@@ -25,6 +25,8 @@ import { ForgetAction } from '../components/ForgetAction'
 import { SuppressAction } from '../components/SuppressAction'
 import type { ForgetRequest } from '../api/retention'
 import { HighlightPanel } from '../components/HighlightPanel'
+import { speakerLabel } from '../speaker'
+import { onSessionReset, sessionGeneration } from '../session-state'
 
 const INDEXING_LABELS: Record<string, string> = {
   pending: '语义索引待更新',
@@ -103,7 +105,7 @@ function TurnRow({ turn, recordingId, onOpenEvidence, onChanged, onCorrectionSuc
       <header className="turn-header">
         <span className="turn-time">{offsetTime(turn.global_start_ms)}</span>
         <span className="turn-speaker">
-          {turn.speaker_scoped_id ? `${turn.speaker_scoped_id} ` : ''}
+          {turn.speaker_scoped_id ? `${speakerLabel(turn.speaker_scoped_id)} ` : ''}
           {turn.speaker_confirmed === true && turn.speaker_person_id ? `（${turn.speaker_person_id}）` : '未确认身份'}
         </span>
         {turn.ambient && <span className="ambient-tag">环境音</span>}
@@ -143,12 +145,14 @@ function RecordingTurns({
   includeAmbient,
   onOpenEvidence,
   onChanged,
+  refreshVersion,
 }: {
   conversationId: string
   recording: RecordingView
   includeAmbient: boolean
   onOpenEvidence: (turnId: string) => void
   onChanged: () => void
+  refreshVersion: number
 }) {
   const [offset, setOffset] = useState(0)
   const [items, setItems] = useState<TurnView[]>([])
@@ -156,7 +160,7 @@ function RecordingTurns({
   const [autoPages, setAutoPages] = useState(0)
   const [correctionSubmitted, setCorrectionSubmitted] = useState(false)
 
-  const requestKey = `${conversationId}:${recording.recording_id}:${includeAmbient}:${offset}`
+  const requestKey = `${conversationId}:${recording.recording_id}:${includeAmbient}:${offset}:${refreshVersion}`
   const { data: result, loading, error, reload } = useApi(
     (signal) =>
       getTurns(
@@ -178,7 +182,7 @@ function RecordingTurns({
   useEffect(() => {
     if (!data) return
     setItems((previous) => {
-      const combined = offset === 0 ? data.items : [...previous, ...data.items]
+      const combined = offset === 0 ? data.items : [...previous.filter((item) => !data.items.some((next) => next.id === item.id)), ...data.items]
       const seen = new Set<string>()
       return combined.filter((item) => {
         const key = item.kind === 'turn' ? `turn:${item.id}` : `other:${item.id}`
@@ -229,7 +233,7 @@ function TranscriptTab({ conversation, onOpenEvidence, onChanged }: { conversati
   const [includeAmbient, setIncludeAmbient] = useState(false)
   return (
     <div className="tab-panel">
-      <p className="tab-note">转写为 ASR 原文，只读；纠错需要新的转录修订（本轮不提供）</p>
+      <p className="tab-note">转写保留 ASR 原文；纠错会生成新修订。说话人身份需人工确认。</p>
       <label className="toggle-label">
         <input type="checkbox" checked={includeAmbient} onChange={(event) => setIncludeAmbient(event.target.checked)} />
         环境音（默认隔离）
@@ -243,7 +247,8 @@ function TranscriptTab({ conversation, onOpenEvidence, onChanged }: { conversati
             includeAmbient={includeAmbient}
             onOpenEvidence={onOpenEvidence}
             onChanged={onChanged}
-            key={`${recording.recording_id}:${conversation.processing.original_turns}`}
+            refreshVersion={conversation.processing.original_turns}
+            key={recording.recording_id}
           />
         ))}
     </div>
@@ -268,6 +273,7 @@ interface ConversationDraft {
 }
 
 const conversationDrafts = new Map<string, ConversationDraft>()
+onSessionReset(() => conversationDrafts.clear())
 
 function NotesTab({
   conversation,
@@ -280,6 +286,7 @@ function NotesTab({
   onOpenEvidence: (turnId: string) => void
   highlightedItem: string
 }) {
+  const draftKey = `${sessionGeneration()}:${conversation.conversation_id}`
   const [editingRow, setEditingRow] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [baseSummary, setBaseSummary] = useState('')
@@ -296,7 +303,7 @@ function NotesTab({
   const restoreFocusRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
-    const saved = conversationDrafts.get(conversation.conversation_id)
+    const saved = conversationDrafts.get(draftKey)
     const note = saved && (conversation.notes.find((entry) => entry.row_id === saved.rowId) || saved.note)
     if (!saved || !note) return
     setEditingRow(note.row_id)
@@ -306,7 +313,7 @@ function NotesTab({
     setExpectedVersion(saved.expectedVersion)
     setBaseVersion(saved.baseVersion)
     setNewVersion(`web-${crypto.randomUUID()}`)
-  }, [conversation.conversation_id])
+  }, [draftKey])
 
   useEffect(() => {
     if (!conflict) return
@@ -349,7 +356,7 @@ function NotesTab({
     setEditingRow(note.row_id)
     setEditingNote(note)
     setDraft(note.summary)
-    conversationDrafts.set(conversation.conversation_id, {
+    conversationDrafts.set(draftKey, {
       rowId: note.row_id,
       draft: note.summary,
       baseSummary: note.summary,
@@ -375,7 +382,7 @@ function NotesTab({
         return
       }
       await editNote(conversation.conversation_id, rowId, version, versionId, draft)
-      conversationDrafts.delete(conversation.conversation_id)
+      conversationDrafts.delete(draftKey)
       setEditingRow(null)
       setEditingNote(null)
       setConflict(null)
@@ -414,9 +421,9 @@ function NotesTab({
 
   function retryOnCurrent() {
     if (!conflict?.currentVersion || conflict.currentSummary === null) return
-    const saved = conversationDrafts.get(conversation.conversation_id)
+    const saved = conversationDrafts.get(draftKey)
     if (saved) {
-      conversationDrafts.set(conversation.conversation_id, {
+      conversationDrafts.set(draftKey, {
         ...saved,
         expectedVersion: conflict.currentVersion,
         baseVersion: conflict.currentVersion,
@@ -450,13 +457,13 @@ function NotesTab({
             onDraftChange={(value) => {
               setDraft(value)
               if (editingNote) {
-                const saved = conversationDrafts.get(conversation.conversation_id)
-                if (saved) conversationDrafts.set(conversation.conversation_id, { ...saved, draft: value })
+                const saved = conversationDrafts.get(draftKey)
+                if (saved) conversationDrafts.set(draftKey, { ...saved, draft: value })
               }
             }}
             onStartEdit={() => startEdit(note)}
             onCancelEdit={() => {
-              conversationDrafts.delete(conversation.conversation_id)
+              conversationDrafts.delete(draftKey)
               setEditingRow(null)
               setEditingNote(null)
               setConflict(null)
@@ -655,6 +662,10 @@ export function DetailPage() {
     }
     previousStageRef.current = stage
   }, [processing, reload])
+  useEffect(() => {
+    const count = processing?.status?.original_turns
+    if (data && typeof count === 'number' && count !== data.processing.original_turns) reload()
+  }, [processing?.status?.original_turns, data?.processing.original_turns, reload])
 
   useEffect(() => {
     setTab('transcript')

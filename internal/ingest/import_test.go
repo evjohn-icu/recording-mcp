@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/asrinput"
-	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
 )
@@ -58,12 +58,12 @@ type flakyTranscriber struct {
 	calls    int
 }
 
-func (f *flakyTranscriber) Transcribe(ctx context.Context, pcmPath string, meta cloudsync.MetaBasis) ([]asrinput.Result, error) {
+func (f *flakyTranscriber) Transcribe(ctx context.Context, pcmPath string, meta asrprovider.MetaBasis) ([]asrinput.Result, error) {
 	f.calls++
 	if f.calls <= f.failures {
 		return nil, errors.New("synthetic ASR outage")
 	}
-	return cloudsync.FixtureTranscriber{}.Transcribe(ctx, pcmPath, meta)
+	return asrprovider.FixtureTranscriber{}.Transcribe(ctx, pcmPath, meta)
 }
 
 type testEnv struct {
@@ -91,7 +91,7 @@ func newTestEnv(t *testing.T, mutate func(*Config)) *testEnv {
 	decode := &fakeDecoder{}
 	cfg := Config{
 		Store: store, DB: store.DB(), AudioDir: audio,
-		Decoder: decode, Transcription: cloudsync.FixtureTranscriber{},
+		Decoder: decode, Transcription: asrprovider.FixtureTranscriber{},
 		ASRProvider: "fixture", TranscriptRevision: "asr-v1",
 	}
 	if mutate != nil {
@@ -116,6 +116,17 @@ func (e *testEnv) job(id string) process.Job {
 	job, err := process.Get(context.Background(), e.store.DB(), id)
 	if err != nil {
 		e.t.Fatal(err)
+	}
+	return *job
+}
+
+func claimStage(t *testing.T, db *sql.DB, stage, id string) process.Job {
+	t.Helper()
+	job, err := process.Claim(context.Background(), db, process.ClaimOptions{
+		WorkerID: "ingest-test", Stages: []string{stage}, Lease: time.Hour, Now: time.Now(),
+	})
+	if err != nil || job == nil || job.ID != id {
+		t.Fatalf("claim %s (%s): job=%v, err=%v", stage, id, job, err)
 	}
 	return *job
 }
@@ -212,7 +223,9 @@ func TestImportNormal(t *testing.T) {
 		t.Fatalf("audio info: %+v", res.Audio)
 	}
 	env.runIngest(env.job(res.JobID))
-	env.runASR(env.job(env.asrJobID(res.ConversationID)))
+	if err := env.runASR(claimStage(t, env.store.DB(), "asr", env.asrJobID(res.ConversationID))); err != nil {
+		t.Fatal(err)
+	}
 
 	if got := env.count(`SELECT COUNT(*) FROM conversations WHERE id=?`, res.ConversationID); got != 1 {
 		t.Fatalf("conversations=%d", got)
@@ -269,7 +282,9 @@ func TestImportDuplicateIsIdempotent(t *testing.T) {
 	}
 
 	env.runIngest(env.job(first.JobID))
-	env.runASR(env.job(env.asrJobID(first.ConversationID)))
+	if err := env.runASR(claimStage(t, env.store.DB(), "asr", env.asrJobID(first.ConversationID))); err != nil {
+		t.Fatal(err)
+	}
 	if got := env.count(`SELECT COUNT(*) FROM source_attachments WHERE conversation_id=? AND active=1`, first.ConversationID); got != 1 {
 		t.Fatalf("active attachments after replay=%d", got)
 	}
@@ -327,7 +342,7 @@ func TestImportSurvivesServerRestart(t *testing.T) {
 	defer store.Close()
 	svc, err := New(Config{
 		Store: store, DB: store.DB(), AudioDir: env.audio,
-		Decoder: &fakeDecoder{}, Transcription: cloudsync.FixtureTranscriber{},
+		Decoder: &fakeDecoder{}, Transcription: asrprovider.FixtureTranscriber{},
 		ASRProvider: "fixture", TranscriptRevision: "asr-v1",
 	})
 	if err != nil {
@@ -344,11 +359,8 @@ func TestImportSurvivesServerRestart(t *testing.T) {
 	if err := store.DB().QueryRow(`SELECT id FROM processing_jobs WHERE stage='asr' AND input_snapshot_id=?`, res.ConversationID).Scan(&asrID); err != nil {
 		t.Fatal(err)
 	}
-	asrJob, err := process.Get(context.Background(), store.DB(), asrID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.RunASRJob(context.Background(), *asrJob); err != nil {
+	asrJob := claimStage(t, store.DB(), "asr", asrID)
+	if _, err := svc.RunASRJob(context.Background(), asrJob); err != nil {
 		t.Fatalf("asr after restart: %v", err)
 	}
 }
@@ -427,7 +439,7 @@ func TestFailedASRJobRetryDoesNotDuplicateRecords(t *testing.T) {
 	if err := process.Fail(ctx, env.store.DB(), job.ID, job.LeaseToken, `{"error":"synthetic ASR outage"}`, true, now); err != nil {
 		t.Fatal(err)
 	}
-	retried, err := process.RetryFailedForConversation(ctx, env.store.DB(), res.ConversationID, asrID, 1, "retry-1", now.Add(time.Second))
+	retried, err := env.store.RetryFailedForConversation(ctx, res.ConversationID, asrID, 1, "retry-1", now.Add(time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

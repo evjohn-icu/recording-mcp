@@ -91,17 +91,14 @@ func (s *Service) audioCapabilityStatus(ctx context.Context, recordingID, capabi
 		}
 		return "unavailable", code, "provide the pinned local model files"
 	}
-	var jobID, status string
-	err := s.Store.DB().QueryRowContext(ctx,
-		`SELECT j.id,j.status FROM audio_analysis_heads h JOIN processing_jobs j ON j.id=h.desired_job_id
-		 WHERE h.recording_id=? AND h.capability=?`, recordingID, capability).Scan(&jobID, &status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "not_requested", "", "enqueue the capability with context-audio"
-	}
+	job, ok, err := s.AudioRuns.DesiredJobStatus(ctx, recordingID, capability)
 	if err != nil {
 		return "unavailable", "audio_status_unavailable", "retry after the database is readable"
 	}
-	switch status {
+	if !ok {
+		return "not_requested", "", "enqueue the capability with context-audio"
+	}
+	switch job.Status {
 	case "queued", "retry_wait":
 		return "queued", "", ""
 	case "running":
@@ -167,9 +164,8 @@ func (s *Service) EventAudioClip(ctx context.Context, eventID string) (*AudioCli
 			return nil, audioError(CodeAudioMissing, "该片段不可用", 404)
 		}
 	}
-	var conversationID string
-	if err := s.Store.DB().QueryRowContext(ctx,
-		`SELECT conversation_id FROM recordings WHERE id=?`, event.RecordingID).Scan(&conversationID); err != nil {
+	conversationID, err := s.Store.RecordingConversation(ctx, event.RecordingID)
+	if err != nil {
 		return nil, audioError(CodeAudioMissing, "本机找不到音频文件", 404)
 	}
 	release, lockErr := retention.Lock(ctx, s.audioRoot, false)

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/contextbrief"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
 )
@@ -87,7 +88,7 @@ func enqueue(ctx context.Context, db *sql.DB, store *memory.Store, id, requestID
 		return "", false, err
 	}
 	var active, activePayload string
-	err = tx.QueryRowContext(ctx, `SELECT j.id,j.payload_json FROM processing_jobs j JOIN consolidation_requests cr ON cr.job_id=j.id WHERE cr.registration_id=? AND j.stage='consolidate' AND j.status IN ('queued','running','retry_wait') AND json_extract(j.payload_json,'$.expected_version')=? AND json_extract(j.payload_json,'$.snapshot_id')=? AND json_extract(j.payload_json,'$.fingerprint')=? ORDER BY j.created_at,j.id LIMIT 1`, id, p.ExpectedVersion, p.SnapshotID, p.Fingerprint).Scan(&active, &activePayload)
+	err = tx.QueryRowContext(ctx, `SELECT j.id,j.payload_json FROM processing_jobs j JOIN consolidation_requests cr ON cr.job_id=j.id WHERE cr.registration_id=? AND j.stage=? AND j.status IN ('queued','running','retry_wait') AND json_extract(j.payload_json,'$.expected_version')=? AND json_extract(j.payload_json,'$.snapshot_id')=? AND json_extract(j.payload_json,'$.fingerprint')=? ORDER BY j.created_at,j.id LIMIT 1`, id, jobproto.StageConsolidate, p.ExpectedVersion, p.SnapshotID, p.Fingerprint).Scan(&active, &activePayload)
 	if err == nil {
 		var spec jobPayload
 		if json.Unmarshal([]byte(activePayload), &spec) == nil && spec.ExpectedVersion == p.ExpectedVersion && spec.SnapshotID == p.SnapshotID && spec.Fingerprint == p.Fingerprint {
@@ -108,7 +109,7 @@ func enqueue(ctx context.Context, db *sql.DB, store *memory.Store, id, requestID
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return "", false, err
 	}
-	job, inserted, err := process.EnqueueTx(ctx, tx, process.Spec{Stage: "consolidate", InputSnapshotID: p.SnapshotID, IdempotencyKey: "consolidate|" + id + "|" + hex.EncodeToString(nonce[:]), PayloadJSON: string(data), MaxAttempts: 3}, now)
+	job, inserted, err := process.EnqueueTx(ctx, tx, process.Spec{Stage: jobproto.StageConsolidate, InputSnapshotID: p.SnapshotID, IdempotencyKey: "consolidate|" + id + "|" + hex.EncodeToString(nonce[:]), PayloadJSON: string(data), MaxAttempts: 3}, now)
 	if err != nil {
 		return "", false, err
 	}

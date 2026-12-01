@@ -19,6 +19,7 @@ data class RecordingEntity(
     val createdAt: Long,
     val syncedAt: Long? = null,
     val transcriptionState: String? = null,
+    val pairingTargetId: String? = null,
 )
 
 /** 分块行，主键 (recordingId, seq)。state 取值 = [ChunkState].name。 */

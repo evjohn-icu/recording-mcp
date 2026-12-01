@@ -26,6 +26,12 @@ flowchart TD
 - 索引与评估旁路：`bin/context-embed` 构建 `memory_embeddings`（迁移 v12），`bin/context-eval` 离线评估检索与投影。
 - Worker 通过任务队列租约处理转写、提炼、发布、关联和索引，可配置独立的音频分析阶段。 [处理链路](docs/processing.md)
 
+内部依赖按职责划分：`asrprovider` 提供同步无关的转写接口与适配器；`jobproto` 定义持久任务的阶段、payload 与处理器版本；`workerstatus` 拥有 worker 心跳及能力上报；`memorylink` 拥有关联校验、存储与复核，检索和投影无需依赖处理流水线。Web 与 MCP 通过 `app.Service` 调用业务操作。SQLite 仍是本地共享存储，修订失效与遗忘继续在同一事务内协调各数据所有者。
+
+Web 启动能力与 worker 心跳类型由 Go 的实际 JSON 类型生成到 `web/src/api/generated-runtime.ts`。修改相关 DTO 后运行 `go run ./cmd/web-contract`，`make web-contract-check` 检查生成结果是否漂移。
+
+存储读取按数据职责集中到 `memory`、`memorylink` 与 `audioanalysis` 的具名接口；`retention` 集中音频和归纳的修订失效、遗忘清理及预览摘要查询。`memory` 仍是本地持久化事务的协调者：原话、任务、派生来源与遗忘围栏共享一个 SQLite 事务，领域包尚不能独立替换数据库。
+
 ## 已实现 / 实验 / 计划
 
 - ✅ 已实现：转写摄入与修订取代（stale 追踪）、extract/publish 候选记忆链路、话题关联提议与人工复核、说话人绑定与修订级身份投影、环境音分离、混合检索（字面 + 语义 + 已确认链接分支 + 融合打分与逐条来源 `retrieval_sources`）、上下文投影 v0（`get_current_context`）、确定性离线评估、任务队列 worker、跨设备采集链路（Android 分块录音 → Cloudflare ingest-v1 → `context-sync` 拉取入库）。
@@ -73,7 +79,7 @@ docker compose up -d --build
 - 逐句转写常显播放和查看证据；纠错、事实报告、说话人审核与永久遗忘位于“更多操作”。折叠不会卸载未提交表单；Escape 先由弹窗处理，其余情况下收起操作并返回摘要焦点。
 - 详情页可“生成本次简报”，世界线可按真实来源主题“生成主题简报”。链接只预选范围，仍须主动生成；缺失、无权访问或未选来源时禁止生成。来源有效状态与断言确认状态分开展示，中文标签用于页面和 Markdown，原始标识保留在技术详情与导出中。
 - `/settings#pairing` 将采集服务 HTTPS 地址和管理员在终端签发的一次性码转换为二维码；页面不调用管理 API、不保存配对码。Android 扫码只预填，核对目标地址后点击“配对”才交换设备凭据。
-- `ASR_PROVIDER=off` 时服务可用但不能上传：`/api/capabilities` 返回 `asr_not_configured`，上传返回 409 并给出下一步。配置 `ASR_PROVIDER=doubao` + `VOLC_API_KEY`（或使用明确的 `fixture` 演示模式）后，Web 与 worker 必须使用同一个值。离线场景可用 `ASR_PROVIDER=ark|qwen` 在宿主机以 float16 运行本地模型（[docs/productization/local-asr.md](docs/productization/local-asr.md)）。
+- `ASR_PROVIDER=off` 时服务可用但不能上传：`/api/capabilities` 返回 `asr_not_configured`，上传返回 409 并给出下一步。配置 `ASR_PROVIDER=doubao` + `VOLC_API_KEY`（或使用明确的 `fixture` 演示模式）后，Web 与 worker 必须使用同一个值。宿主机离线 ASR 支持 `ark|qwen|whisper`；Whisper 可选 `--asr-model large-v3|turbo`，使用独立 `.venv-whisper`，支持 `float16` 或 `int8_float16`（[本地 ASR](docs/productization/local-asr.md)）。
 - 上传上限 2 GiB；服务端先按扩展名过滤，再用 `ffprobe` 真实探测；失败返回 `invalid_audio`。
 - 阶段进度：音频接收 → 语音转写 → 信息提炼 → 发布 → 索引；失败阶段带 `error_code`/`error_action` 与重试。
 - Profile 整体备份和恢复使用 `context-backup`，操作前停止所有写入者，恢复时用可信 profile 根目录校验遗忘屏障。 [部署、备份、升级与排障](docs/productization/deployment.md)
@@ -138,7 +144,7 @@ scripts/local-start.sh home
 
 日常部署可用 `DAILY_SEARCH=1` 显式启用 Web 的 v2＋RRF 默认搜索，需配置真实 embedding 并先为同一 Profile 建立索引。页面会读取服务端默认值，保留显式 URL 选择；主题筛选自动使用 raw 融合。归纳可通过 `CONSOLIDATE_PI_PROVIDER`、`CONSOLIDATE_MODEL` 复用 Pi 已保存的模型，密钥由 worker 在启动时读取。部署步骤见 [日常检索与归纳](docs/local-v2.md#日常检索与归纳)。
 
-当前 SQLite schema 为 v26。升级须停写并备份完整 Profile；v26 的清理 capability 会阻止旧二进制执行遗忘、抑制和退休。命令与回滚限制见 [部署与升级](docs/productization/deployment.md#升级)。当前工作站的用户级 Web/worker 与 embedding 服务操作见 [本机运行说明](docs/local-v2.md#日常检索与归纳)；仓库启动器不会自动安装这些 unit。
+当前 SQLite schema 为 v27，新增说话人分段到转写轮次的派生映射。升级须停写并备份完整 Profile；v26 起的清理 capability 会阻止更旧二进制执行遗忘、抑制和退休。命令与回滚限制见 [部署与升级](docs/productization/deployment.md#升级)。当前工作站的用户级 Web/worker 与 embedding 服务操作见 [本机运行说明](docs/local-v2.md#日常检索与归纳)；仓库启动器不会自动安装这些 unit。
 
 普通 Web 搜索页默认走 legacy/v1 字面检索（lexical）；上文的 hash/raw 是开启混合检索后采用的 provider 与融合默认。显式 `DAILY_SEARCH=1` 才让页面默认 hybrid/v2/RRF。语义分支使用 SQLite exact 扫描或可选 ANN 是另一项后端配置，不能用它表示页面搜索模式。
 
@@ -154,7 +160,7 @@ scripts/local-gpu-up.sh --profile home         # 启动 web/worker（默认 127.
 scripts/local-gpu-up.sh --profile home --cycles 5 --no-build  # 五轮启停验收
 ```
 
-默认 `--backend qwen`；也可 `--backend ark`。启动器校验 `.env` 属主与 `600` 权限，ASR 与可选 embedding 共用 profile 内 `gpu.lock`，SIGTERM 后写 `artifacts/local-gpu/startup.json`。ASR 不可用时服务降级启动，`/api/capabilities` 与详情页显示原因，其他功能保持可用。详见 [GPU 部署](docs/productization/gpu-deployment.md) 与 [长音频可靠性](docs/productization/long-audio-reliability.md)。
+默认 `--backend qwen`；也可 `--backend ark` 或 `--backend whisper --model large-v3|turbo --dtype float16|int8_float16`。Whisper 使用独立 `.venv-whisper`；ARK/Qwen 和 embedding 使用 `.venv-asr`。启动器校验 `.env` 属主与 `600` 权限，ASR 与可选 embedding 共用用户级 GPU 锁，SIGTERM 后写 `artifacts/local-gpu/startup.json`。ASR 不可用时服务降级启动，`/api/capabilities` 与详情页显示原因，其他功能保持可用。`AUDIO_ANALYSIS_CONFIG` 同时传给 Web 与 worker 以启用说话人分段。详见 [GPU 部署](docs/productization/gpu-deployment.md) 与 [长音频可靠性](docs/productization/long-audio-reliability.md)。
 
 可选本地 embedding 依赖同一 `.venv-asr`：
 

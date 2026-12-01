@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/decision"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/plane"
 	"recordingmcp/internal/process"
 )
@@ -193,11 +194,11 @@ func TestWorldlineAnalysisJobConsumesFrozenPairsAndReportsProgress(t *testing.T)
 	const scope, request = "profile-test", "frozen-request"
 	key := "worldline|" + scope + "|" + request
 	payload, _ := json.Marshal(map[string]any{"scope": scope, "request_id": request, "source_snapshot_version": "snapshot-v1", "pairs": pairs, "references": []EvidenceReference{{TurnID: turn, Revision: rev}}, "source_note_versions": map[string]string{}, "source_conversation_ids": []string{}})
-	jobID, _, err := process.Enqueue(ctx, svc.Time.Store.DB(), process.Spec{Stage: worldlineJobStage, InputSnapshotID: "snapshot-v1", IdempotencyKey: key, PayloadJSON: string(payload), MaxAttempts: 5}, time.Now())
+	jobID, _, err := process.Enqueue(ctx, svc.Time.Store.DB(), process.Spec{Stage: jobproto.StageWorldline, InputSnapshotID: "snapshot-v1", IdempotencyKey: key, PayloadJSON: string(payload), MaxAttempts: 5}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	claimed, err := process.Claim(ctx, svc.Time.Store.DB(), process.ClaimOptions{WorkerID: "test-worker", Stages: []string{worldlineJobStage}, Lease: time.Minute, Now: time.Now()})
+	claimed, err := process.Claim(ctx, svc.Time.Store.DB(), process.ClaimOptions{WorkerID: "test-worker", Stages: []string{jobproto.StageWorldline}, Lease: time.Minute, Now: time.Now()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,11 +231,11 @@ func TestWorldlineEmptyFrozenSnapshotCompletesNoCandidates(t *testing.T) {
 	svc, _, _ := durableWorldlineFixture(t, engine)
 	const scope, request = "profile-test", "empty"
 	payload, _ := json.Marshal(map[string]any{"scope": scope, "request_id": request, "source_snapshot_version": "snapshot-empty", "pairs": []semanticPair{}})
-	jobID, _, err := process.Enqueue(ctx, svc.Time.Store.DB(), process.Spec{Stage: worldlineJobStage, InputSnapshotID: "snapshot-empty", IdempotencyKey: "worldline|" + scope + "|" + request, PayloadJSON: string(payload)}, time.Now())
+	jobID, _, err := process.Enqueue(ctx, svc.Time.Store.DB(), process.Spec{Stage: jobproto.StageWorldline, InputSnapshotID: "snapshot-empty", IdempotencyKey: "worldline|" + scope + "|" + request, PayloadJSON: string(payload)}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	claimed, err := process.Claim(ctx, svc.Time.Store.DB(), process.ClaimOptions{WorkerID: "test-worker", Stages: []string{worldlineJobStage}, Lease: time.Minute, Now: time.Now()})
+	claimed, err := process.Claim(ctx, svc.Time.Store.DB(), process.ClaimOptions{WorkerID: "test-worker", Stages: []string{jobproto.StageWorldline}, Lease: time.Minute, Now: time.Now()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,11 +259,11 @@ func TestCancelledWorldlineLeaseCannotPublishPair(t *testing.T) {
 	pair := testSemanticPairs(turn, rev, 1)[0]
 	scope, request := "profile-test", "cancelled"
 	payload, _ := json.Marshal(map[string]any{"scope": scope, "request_id": request, "source_snapshot_version": "snapshot-cancel", "pairs": []semanticPair{pair}})
-	jobID, _, err := process.Enqueue(ctx, svc.Time.Store.DB(), process.Spec{Stage: worldlineJobStage, InputSnapshotID: "snapshot-cancel", IdempotencyKey: "worldline|" + scope + "|" + request, PayloadJSON: string(payload)}, time.Now())
+	jobID, _, err := process.Enqueue(ctx, svc.Time.Store.DB(), process.Spec{Stage: jobproto.StageWorldline, InputSnapshotID: "snapshot-cancel", IdempotencyKey: "worldline|" + scope + "|" + request, PayloadJSON: string(payload)}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	claimed, err := process.Claim(ctx, svc.Time.Store.DB(), process.ClaimOptions{WorkerID: "test-worker", Stages: []string{worldlineJobStage}, Lease: time.Minute, Now: time.Now()})
+	claimed, err := process.Claim(ctx, svc.Time.Store.DB(), process.ClaimOptions{WorkerID: "test-worker", Stages: []string{jobproto.StageWorldline}, Lease: time.Minute, Now: time.Now()})
 	if err != nil {
 		t.Fatal(err)
 	}

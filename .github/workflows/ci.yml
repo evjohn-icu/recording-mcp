@@ -56,6 +56,7 @@ jobs:
           cache: true
       - name: Install ffmpeg for real decoder tests
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: make web-contract-check
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - run: make build

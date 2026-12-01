@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/asrinput"
-	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/pipeline"
 	"recordingmcp/internal/process"
@@ -18,7 +18,7 @@ import (
 	"recordingmcp/internal/worker"
 )
 
-// stubChunkTranscriber implements cloudsync.ChunkTranscriber without a model.
+// stubChunkTranscriber implements asrprovider.ChunkTranscriber without a model.
 // It plans windows exactly like the runner, so the ingest checkpoint logic is
 // exercised for real; only inference is faked.
 type stubChunkTranscriber struct {
@@ -36,18 +36,18 @@ type stubChunkTranscriber struct {
 
 func (s *stubChunkTranscriber) WindowPlan() (int64, int64) { return s.windowMS, s.overlapMS }
 
-func (s *stubChunkTranscriber) Transcribe(context.Context, string, cloudsync.MetaBasis) ([]asrinput.Result, error) {
+func (s *stubChunkTranscriber) Transcribe(context.Context, string, asrprovider.MetaBasis) ([]asrinput.Result, error) {
 	return nil, errors.New("whole-file path must not be used for a chunk transcriber")
 }
 
-func (s *stubChunkTranscriber) TranscribeChunks(_ context.Context, pcmPath string, meta cloudsync.MetaBasis, skip []int, onResult func(asrinput.Result) error) error {
+func (s *stubChunkTranscriber) TranscribeChunks(_ context.Context, pcmPath string, meta asrprovider.MetaBasis, skip []int, onResult func(asrinput.Result) error) error {
 	s.calls++
 	s.skipped = append(s.skipped, skip...)
 	info, err := os.Stat(pcmPath)
 	if err != nil {
 		return err
 	}
-	plan, err := cloudsync.PlanWindows(info.Size()/32, s.windowMS, s.overlapMS)
+	plan, err := asrprovider.PlanWindows(info.Size()/32, s.windowMS, s.overlapMS)
 	if err != nil {
 		return err
 	}
@@ -74,7 +74,7 @@ func (s *stubChunkTranscriber) TranscribeChunks(_ context.Context, pcmPath strin
 	return nil
 }
 
-func stubWindowResult(window cloudsync.Window, meta cloudsync.MetaBasis) asrinput.Result {
+func stubWindowResult(window asrprovider.Window, meta asrprovider.MetaBasis) asrinput.Result {
 	start, end := window.StartMS, window.EndMS
 	return asrinput.Result{
 		ContractVersion: asrinput.ContractVersion,
@@ -105,6 +105,12 @@ func stubWindowResult(window cloudsync.Window, meta cloudsync.MetaBasis) asrinpu
 // chunkEnv imports one 31 s recording and returns the ASR job. The stub window
 // geometry makes the window count explicit (7 windows of 5 s, no overlap).
 func chunkEnv(t *testing.T, stub *stubChunkTranscriber) (*testEnv, process.Job, ImportResult) {
+	t.Helper()
+	env, queued, res := queuedChunkEnv(t, stub)
+	return env, claimStage(t, env.store.DB(), "asr", queued.ID), res
+}
+
+func queuedChunkEnv(t *testing.T, stub *stubChunkTranscriber) (*testEnv, process.Job, ImportResult) {
 	t.Helper()
 	env := newTestEnv(t, func(cfg *Config) {
 		cfg.Decoder = &fakeDecoder{info: AudioInfo{DurationMS: 31000, Format: "wav", SampleRate: 16000, Channels: 1}}
@@ -179,7 +185,7 @@ func TestRunASRJobKeepsPartialStateOnWindowFailure(t *testing.T) {
 	stub := &stubChunkTranscriber{windowMS: 5000}
 	env, job, res := chunkEnv(t, stub)
 	stub.failAt = 3
-	stub.failErr = &cloudsync.RunnerError{Code: "asr_timeout", Message: "cloudsync: local ASR runner failed: window timeout", Index: 3}
+	stub.failErr = &asrprovider.RunnerError{Code: "asr_timeout", Message: "cloudsync: local ASR runner failed: window timeout", Index: 3}
 	_ = env.runASR(job)
 	state, completed, failed, expected := asrProgress(t, env, res)
 	if state != "partial" || completed != 2 || failed != 1 || expected != 7 {
@@ -227,7 +233,7 @@ func TestRunASRJobMapsCUDAOutOfMemory(t *testing.T) {
 	stub := &stubChunkTranscriber{windowMS: 5000}
 	env, job, _ := chunkEnv(t, stub)
 	stub.failAt = 2
-	stub.failErr = &cloudsync.RunnerError{Code: "asr_oom", Message: "cloudsync: local ASR runner failed: CUDA out of memory", Index: 2}
+	stub.failErr = &asrprovider.RunnerError{Code: "asr_oom", Message: "cloudsync: local ASR runner failed: CUDA out of memory", Index: 2}
 	_, err := env.svc.RunASRJob(context.Background(), job)
 	var structured *Error
 	if !errors.As(err, &structured) {

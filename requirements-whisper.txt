@@ -1,0 +1,19 @@
+# Whisper backend runtime (faster-whisper on CTranslate2, no torch).
+# Python 3.12 recommended. Install into a DEDICATED venv; the ARK/Qwen venv
+# (.venv-asr) runs torch and must never share this interpreter:
+#
+#   uv venv --python 3.12 .venv-whisper
+#   uv pip install --python .venv-whisper/bin/python -r requirements-whisper.txt
+#
+# Versions match the RTX 2070 bench environment verified on 2026-11-29
+# (artifacts/whisper-2070-20261129/requirements-whisper-tested.txt and
+# .venv-whisper). The pip NVIDIA wheels provide the CUDA libraries
+# ctranslate2 dlopens; scripts/local-asr.py re-execs once with their lib dirs
+# on LD_LIBRARY_PATH so no external LD_LIBRARY_PATH setup is needed.
+faster-whisper==1.2.1
+ctranslate2==4.9.1
+av==16.0.1
+numpy==2.5.5
+huggingface-hub==2.5.0
+nvidia-cublas-cu12==12.9.3.13
+nvidia-cudnn-cu12==9.28.1.4

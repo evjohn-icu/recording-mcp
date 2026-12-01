@@ -16,6 +16,7 @@ import (
 
 	"recordingmcp/internal/decision"
 	"recordingmcp/internal/generate"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/process"
 )
 
@@ -61,11 +62,7 @@ func (h *ExtractHandler) Execute(ctx context.Context, job process.Job) (string, 
 	if h.DB == nil {
 		return "", errors.New("pipeline: ExtractHandler.DB is required")
 	}
-	var payload struct {
-		ConversationID string   `json:"conversation_id"`
-		SegmentID      string   `json:"segment_id"`
-		TurnIDs        []string `json:"turn_ids"`
-	}
+	var payload jobproto.ExtractPayload
 	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
 		return "", fmt.Errorf("pipeline: decode payload: %w", err)
 	}
@@ -287,14 +284,12 @@ func enqueuePublish(ctx context.Context, db *sql.DB, conversationID string) erro
 		setKey = hex.EncodeToString(sum[:])[:16]
 	}
 
-	payload, err := json.Marshal(struct {
-		ConversationID string `json:"conversation_id"`
-	}{ConversationID: conversationID})
+	payload, err := json.Marshal(jobproto.PublishPayload{ConversationID: conversationID})
 	if err != nil {
 		return fmt.Errorf("pipeline: encode publish payload: %w", err)
 	}
 	spec := process.Spec{
-		Stage:           "publish",
+		Stage:           jobproto.StagePublish,
 		InputSnapshotID: conversationID,
 		IdempotencyKey:  "publish|" + conversationID + "|" + setKey,
 		PayloadJSON:     string(payload),

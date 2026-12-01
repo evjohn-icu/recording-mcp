@@ -406,6 +406,9 @@ func TestProfilePasswordChangeRevokesSessions(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("password change: %d", resp.StatusCode)
 	}
+	if got := resp.Header.Get("Link"); got != `</settings#profile-password>; rel="help"` {
+		t.Fatalf("missing password deployment guidance: Link = %q", got)
+	}
 	resp = request(http.MethodGet, "/api/session", "", cookie, "")
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {

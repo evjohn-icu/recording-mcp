@@ -2,13 +2,11 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
+	"recordingmcp/internal/memory"
 	"recordingmcp/internal/plane"
 	"recordingmcp/internal/retention"
-	"strings"
 )
 
 // CleanupForget removes managed external copies only after the durable DB
@@ -19,8 +17,8 @@ func (s *Service) CleanupForget(ctx context.Context, id string) error {
 		return err
 	}
 	defer release()
-	var conversationID, affectedJSON string
-	if err := s.Store.DB().QueryRowContext(ctx, `SELECT conversation_id,affected_recordings_json FROM forget_tombstones WHERE id=?`, id).Scan(&conversationID, &affectedJSON); err != nil {
+	manifest, err := s.Store.ForgetStagingManifest(ctx, id)
+	if err != nil {
 		return err
 	}
 	// Analysis staging is removed for exactly the recordings persisted with
@@ -28,41 +26,18 @@ func (s *Service) CleanupForget(ctx context.Context, id string) error {
 	// by the redaction transaction, so this never infers a range: a legacy
 	// tombstone carries '[]' and keeps its staging. A deletion failure keeps
 	// the forget pending for an explicit retry.
-	var affected []string
-	if err := json.Unmarshal([]byte(affectedJSON), &affected); err != nil {
-		return fmt.Errorf("forget staging manifest: %w", err)
-	}
-	if err := removeAnalysisStaging(s.audioRoot, affected); err != nil {
+	if err := removeAnalysisStaging(s.audioRoot, manifest.RecordingIDs); err != nil {
 		return err
 	}
-	rows, err := s.Store.DB().QueryContext(ctx, `SELECT path,COALESCE(start_byte,0),COALESCE(end_byte,0),remove_file FROM forget_files WHERE tombstone_id=? AND done=0 ORDER BY path`, id)
-	if err != nil {
-		return err
-	}
-	type file struct {
-		path       string
-		start, end int64
-		remove     bool
-	}
-	var files []file
-	for rows.Next() {
-		var f file
-		if err = rows.Scan(&f.path, &f.start, &f.end, &f.remove); err != nil {
-			rows.Close()
-			return err
-		}
-		files = append(files, f)
-	}
-	err = rows.Err()
-	rows.Close()
+	files, err := s.Store.PendingForgetFiles(ctx, id)
 	if err != nil {
 		return err
 	}
 	for _, f := range files {
-		if err := eraseAudioFile(s.audioRoot, f.path, f.start, f.end, f.remove); err != nil {
+		if err := eraseAudioFile(s.audioRoot, f.Path, f.StartByte, f.EndByte, f.RemoveFile); err != nil {
 			return err
 		}
-		if _, err := s.Store.DB().ExecContext(ctx, `UPDATE forget_files SET done=1 WHERE tombstone_id=? AND path=?`, id, f.path); err != nil {
+		if err := s.Store.MarkForgetFileDone(ctx, id, f.Path); err != nil && !errors.Is(err, memory.ErrForgetFileNotFound) {
 			return err
 		}
 	}
@@ -71,52 +46,9 @@ func (s *Service) CleanupForget(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
-		chosen := map[string]bool{}
-		for _, e := range events {
-			conversationMatches := e.ConversationID != "" && e.ConversationID == conversationID
-			refs, malformed := sourceReferences(e)
-			// Events built from evidence spanning conversations have no single
-			// ConversationID. A missing referenced turn means at least one of
-			// their source copies was removed; purge the mixed derived payload.
-			// For events without a precise locator, retain the existing
-			// conversation-scoped conservative rule below.
-			if !conversationMatches && (len(refs) == 0 || malformed) {
-				continue
-			}
-			// Legacy copies without precise provenance cannot safely retain
-			// content from the affected conversation. Explicit independent
-			// evidence is preserved, even when its revision is stale.
-			if len(refs) == 0 || malformed {
-				if conversationMatches {
-					chosen[e.ID] = true
-				}
-				continue
-			}
-			for _, ref := range refs {
-				at := strings.LastIndex(ref, "@")
-				if at <= 0 {
-					chosen[e.ID] = true
-					break
-				}
-				var exists bool
-				if err := s.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM turns WHERE id=?)`, ref[:at]).Scan(&exists); err != nil {
-					return err
-				}
-				if !exists {
-					chosen[e.ID] = true
-					break
-				}
-			}
-		}
-		for changed := true; changed; {
-			changed = false
-			for _, e := range events {
-				target, _ := e.StructuredData["target_event_id"].(string)
-				if !chosen[e.ID] && target != "" && chosen[target] {
-					chosen[e.ID] = true
-					changed = true
-				}
-			}
+		chosen, err := s.forgetEventIDs(ctx, events, map[string]bool{manifest.ConversationID: true}, nil)
+		if err != nil {
+			return err
 		}
 		ids := make([]string, 0, len(chosen))
 		for id := range chosen {
@@ -140,17 +72,7 @@ func (s *Service) CleanupForget(ctx context.Context, id string) error {
 	}
 	// Do not claim completion while WAL copies are still held by another
 	// reader/process. The caller can retry after those readers release them.
-	var busy, pages, checkpointed int
-	if err := s.Store.DB().QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &pages, &checkpointed); err != nil {
-		return err
-	}
-	if busy != 0 {
-		return errors.New("database readers still hold old WAL pages; retry cleanup")
-	}
-	if _, err := s.Store.DB().ExecContext(ctx, `VACUUM`); err != nil {
-		return err
-	}
-	return nil
+	return s.Store.CompactAfterRedaction(ctx)
 }
 
 // removeAnalysisStaging deletes the per-recording analysis staging

@@ -1,4 +1,4 @@
-package cloudsync
+package asrprovider
 
 import (
 	"bufio"
@@ -142,19 +142,31 @@ func (t LocalTranscriber) WindowPlan() (int64, int64) {
 type localASROutput struct {
 	Language string `json:"language"`
 	Windows  []struct {
-		Index   int    `json:"index"`
-		StartMS int64  `json:"start_ms"`
-		EndMS   int64  `json:"end_ms"`
-		Text    string `json:"text"`
+		Index    int                `json:"index"`
+		StartMS  int64              `json:"start_ms"`
+		EndMS    int64              `json:"end_ms"`
+		Text     string             `json:"text"`
+		Segments *[]localASRSegment `json:"segments,omitempty"`
 	} `json:"windows"`
 }
 
 type localASRWindow struct {
-	Index    int    `json:"index"`
-	StartMS  int64  `json:"start_ms"`
-	EndMS    int64  `json:"end_ms"`
-	Text     string `json:"text"`
-	Language string `json:"language"`
+	Index    int                `json:"index"`
+	StartMS  int64              `json:"start_ms"`
+	EndMS    int64              `json:"end_ms"`
+	Text     string             `json:"text"`
+	Language string             `json:"language"`
+	Segments *[]localASRSegment `json:"segments,omitempty"`
+}
+
+// localASRSegment is one whisper utterance inside a window, in window-relative
+// milliseconds. The shared contract (docs/productization/local-asr.md) keeps
+// windows as the commit unit while letting the Go side translate real
+// word-gap boundaries into separate asrinput.Turns.
+type localASRSegment struct {
+	StartMS int64  `json:"start_ms"`
+	EndMS   int64  `json:"end_ms"`
+	Text    string `json:"text"`
 }
 
 // Transcribe implements Transcriber. It keeps the single-document output the
@@ -318,7 +330,7 @@ func (t LocalTranscriber) transcribe(ctx context.Context, pcmPath string, meta M
 			cancel()
 			break
 		}
-		result, err := t.resultForWindow(window.Index, window.StartMS, window.EndMS, window.Text, durationMS, planned, skipSet, committed, meta)
+		result, err := t.resultForWindow(window.Index, window.StartMS, window.EndMS, window.Text, window.Segments, durationMS, planned, skipSet, committed, meta)
 		if err != nil {
 			callbackErr = err
 			cancel()
@@ -374,7 +386,7 @@ func (t LocalTranscriber) transcribe(ctx context.Context, pcmPath string, meta M
 		if index <= 0 {
 			index = i + 1
 		}
-		result, err := t.resultForWindow(index, w.StartMS, w.EndMS, w.Text, durationMS, planned, skipSet, seen, meta)
+		result, err := t.resultForWindow(index, w.StartMS, w.EndMS, w.Text, w.Segments, durationMS, planned, skipSet, seen, meta)
 		if err != nil {
 			return nil, err
 		}
@@ -384,7 +396,7 @@ func (t LocalTranscriber) transcribe(ctx context.Context, pcmPath string, meta M
 	return results, nil
 }
 
-func (t LocalTranscriber) resultForWindow(index int, startMS, endMS int64, text string, durationMS int64, planned map[int]Window, skipSet, seen map[int]bool, meta MetaBasis) (asrinput.Result, error) {
+func (t LocalTranscriber) resultForWindow(index int, startMS, endMS int64, text string, segments *[]localASRSegment, durationMS int64, planned map[int]Window, skipSet, seen map[int]bool, meta MetaBasis) (asrinput.Result, error) {
 	window, ok := planned[index]
 	if !ok {
 		return asrinput.Result{}, fmt.Errorf("cloudsync: local ASR runner returned window %d outside the %d-window plan", index, len(planned))
@@ -401,7 +413,12 @@ func (t LocalTranscriber) resultForWindow(index int, startMS, endMS int64, text 
 	if startMS != window.StartMS || endMS != window.EndMS {
 		return asrinput.Result{}, fmt.Errorf("cloudsync: local ASR window %d has bounds %d-%dms, plan says %d-%dms", index, startMS, endMS, window.StartMS, window.EndMS)
 	}
+	turns, err := t.turnsForWindow(index, startMS, endMS, text, segments)
+	if err != nil {
+		return asrinput.Result{}, err
+	}
 	segmentID := fmt.Sprintf("segment-%02d", index)
+
 	model := t.Model
 	if meta.Model != nil && strings.TrimSpace(*meta.Model) != "" {
 		model = *meta.Model
@@ -422,7 +439,20 @@ func (t LocalTranscriber) resultForWindow(index int, startMS, endMS int64, text 
 			SourceAudioSHA256:  strPtr(meta.SourceAudioSHA256),
 			Model:              strPtr(model),
 		},
-		Turns: []asrinput.Turn{{
+		Turns: turns,
+	}, nil
+}
+
+// turnsForWindow maps runner output onto asrinput.Turns. A window without a
+// segments array keeps the one legacy turn the ark/qwen runners emit; a
+// whisper window maps each window-relative segment to a turn whose global
+// time is the window offset plus the relative time (shared timestamped
+// contract, docs/productization/local-asr.md). Empty text is dropped, so
+// silence yields a result with zero fabricated turns; original indexes stay
+// stable at 1..n over the emitted turns.
+func (t LocalTranscriber) turnsForWindow(index int, startMS, endMS int64, text string, segments *[]localASRSegment) ([]asrinput.Turn, error) {
+	if segments == nil {
+		return []asrinput.Turn{{
 			ID:            fmt.Sprintf("local-%02d", index),
 			OriginalIndex: 1,
 			Text:          strings.TrimSpace(text),
@@ -430,8 +460,35 @@ func (t LocalTranscriber) resultForWindow(index int, startMS, endMS int64, text 
 			LocalEndMS:    new(endMS - startMS),
 			GlobalStartMS: new(startMS),
 			GlobalEndMS:   new(endMS),
-		}},
-	}, nil
+		}}, nil
+	}
+	windowDur := endMS - startMS
+	prevEnd := int64(0)
+	turns := make([]asrinput.Turn, 0, len(*segments))
+	for i, segment := range *segments {
+		if segment.StartMS < 0 || segment.EndMS <= segment.StartMS || segment.EndMS > windowDur+asrinput.AllowedBoundaryToleranceMS {
+			return nil, fmt.Errorf("cloudsync: local ASR window %d segment %d has invalid bounds %d-%dms (window %dms)", index, i+1, segment.StartMS, segment.EndMS, windowDur)
+		}
+		if i > 0 && segment.StartMS < prevEnd {
+			return nil, fmt.Errorf("cloudsync: local ASR window %d segment %d overlaps the previous segment", index, i+1)
+		}
+		prevEnd = segment.EndMS
+		trimmed := strings.TrimSpace(segment.Text)
+		if trimmed == "" {
+			continue
+		}
+		original := len(turns) + 1
+		turns = append(turns, asrinput.Turn{
+			ID:            fmt.Sprintf("local-%02d-%02d", index, original),
+			OriginalIndex: original,
+			Text:          trimmed,
+			LocalStartMS:  new(segment.StartMS),
+			LocalEndMS:    new(segment.EndMS),
+			GlobalStartMS: new(startMS + segment.StartMS),
+			GlobalEndMS:   new(startMS + segment.EndMS),
+		})
+	}
+	return turns, nil
 }
 
 // classifyRunnerError turns the runner contract (exit 4 = model load, exit 5 =

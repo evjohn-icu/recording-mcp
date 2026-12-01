@@ -78,5 +78,6 @@ func (s *Server) handleProfilePasswordChange(w http.ResponseWriter, r *http.Requ
 	}
 	s.sessions.revokeAll()
 	clearSessionCookie(w)
+	w.Header().Set("Link", `</settings#profile-password>; rel="help"`)
 	w.WriteHeader(http.StatusNoContent)
 }

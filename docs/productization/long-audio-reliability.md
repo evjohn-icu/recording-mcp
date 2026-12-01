@@ -6,12 +6,13 @@ SMART-02 的协议、场景矩阵和实测结果记录了当时的验证。新�
 
 ## 协议
 
-- 窗口计划：Go `cloudsync.PlanWindows(duration, windowMS, overlapMS)` 与 Python `plan_windows` 必须一致（`TestPlanWindowsMatchesRunnerDryRun`）。
-- 分块：本地后端实现 `cloudsync.ChunkTranscriber`；`RunASRJob` 逐窗口写入 `source_attachments` 并回调更新 `completed_chunks/coverage_ms`。
+- 窗口计划：Go `asrprovider.PlanWindows(duration, windowMS, overlapMS)` 与 Python `plan_windows` 必须一致（`TestPlanWindowsMatchesRunnerDryRun`）。
+- 分块：本地后端实现 `asrprovider.ChunkTranscriber`；`RunASRJob` 逐窗口写入 `source_attachments` 并回调更新 `completed_chunks/coverage_ms`。附件事务与每次进度、失败、完成更新都核对 ASR job 的运行状态、attempt、租约令牌和到期时间；过期或已被接管的执行器不能写回原话、派生任务或进度。
 - 续跑：启动时读取 `(recording_id, transcript_revision, active=1)` 的 `segment-%02d`，已存在窗口进入 `--skip`；全部存在时直接置 `done`，不加载模型。
 - 覆盖：活跃区间并集，不用 `MAX(global_end_ms)`；`TestRunASRJobCoverageAccounting` 用 30 s/2 s 窗口确认覆盖为 31000 ms 而非 32000 ms。
 - 失败：`RunnerError` 分类为 `asr_oom`/`asr_model_load_failed`/`asr_timeout`/`asr_runner_failed`；已提交窗口保留，`transcription_state='partial'`（无任何提交时为 `failed`），`failed_chunks` 计数一次。
 - 非本地 provider（doubao/fixture）保持全量路径，并同样写 `total/completed/coverage='done'`。
+- 导入恢复：同一音频根目录对应同一数据库。上传在写事务内串行去重、发布文件和入队，文件及目录同步后才提交；失败后复查已提交引用再清理，避免误删并发成功请求的音频。服务启动时在同一写锁保护下回收 `imports/` 中符合生成命名规则且无已提交引用的最终音频，处理崩溃留下的副本。
 
 ## 场景矩阵
 

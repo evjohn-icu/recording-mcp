@@ -16,8 +16,9 @@ import (
 	"time"
 
 	"recordingmcp/internal/asrinput"
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/audioanalysis"
-	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
 )
@@ -35,7 +36,7 @@ type Service struct {
 	db        *sql.DB
 	audioDir  string
 	decoder   Decoder
-	trans     cloudsync.Transcriber
+	trans     asrprovider.Transcriber
 	provider  string
 	model     string
 	resource  string
@@ -69,12 +70,16 @@ func New(cfg Config) (*Service, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &Service{
+	s := &Service{
 		store: cfg.Store, db: cfg.DB, audioDir: audioDir, decoder: cfg.Decoder,
 		trans: cfg.Transcription, provider: strings.ToLower(strings.TrimSpace(cfg.ASRProvider)),
 		model: cfg.ASRModel, resource: cfg.ASRResourceID, revision: revision, now: now,
 		audio: audioanalysis.NewStore(cfg.DB), audioCfg: cfg.Audio, audioStages: cfg.AudioStages,
-	}, nil
+	}
+	if err := s.recoverImports(); err != nil {
+		return nil, fmt.Errorf("ingest: recover imports: %w", err)
+	}
+	return s, nil
 }
 
 // Decoder exposes the configured decoder for diagnostics.
@@ -167,6 +172,9 @@ func (s *Service) Import(ctx context.Context, r io.Reader, filename string, size
 
 	hash := sha256.New()
 	written, err := io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(r, MaxUploadBytes+1))
+	if err == nil && written <= MaxUploadBytes && size <= MaxUploadBytes {
+		err = tmp.Sync()
+	}
 	closeErr := tmp.Close()
 	if err != nil {
 		return ImportResult{}, fmt.Errorf("ingest: write upload: %w", err)
@@ -196,9 +204,23 @@ func (s *Service) Import(ctx context.Context, r io.Reader, filename string, size
 	conversationID := memory.ConversationID(deviceID, providerID)
 	recordingID := memory.RecordingID(deviceID, providerID)
 
+	// memory.Open starts BEGIN IMMEDIATE. All publishers recheck the identity
+	// under this writer lock before touching its final path.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	defer tx.Rollback()
+	var blocked bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forget_tombstones WHERE recording_id=? OR conversation_id=?) OR EXISTS(SELECT 1 FROM profile_control WHERE id=1 AND retired=1)`, recordingID, conversationID).Scan(&blocked); err != nil {
+		return ImportResult{}, err
+	}
+	if blocked {
+		return ImportResult{}, barrierError("upload identity is permanently forgotten or retired")
+	}
 	// Duplicate: the same bytes were already accepted. Return the existing
 	// ids and job without writing anything.
-	if existing, jobID, err := s.existingImport(ctx, conversationID, recordingID, sum); err != nil {
+	if existing, jobID, err := existingImport(ctx, tx, conversationID, recordingID, sum); err != nil {
 		return ImportResult{}, err
 	} else if existing {
 		return ImportResult{
@@ -209,10 +231,6 @@ func (s *Service) Import(ctx context.Context, r io.Reader, filename string, size
 
 	audioRel := filepath.Join("imports", providerID+ext)
 	audioAbs := filepath.Join(s.audioDir, audioRel)
-	if err := os.Rename(tmpName, audioAbs); err != nil {
-		return ImportResult{}, fmt.Errorf("ingest: store upload: %w", err)
-	}
-
 	payload, err := json.Marshal(ingestPayload{
 		ConversationID: conversationID, RecordingID: recordingID,
 		ProviderRecordingID: providerID, ProviderConversationID: providerID,
@@ -222,11 +240,6 @@ func (s *Service) Import(ctx context.Context, r io.Reader, filename string, size
 	if err != nil {
 		return ImportResult{}, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return ImportResult{}, err
-	}
-	defer tx.Rollback()
 	if _, err := s.store.EnsurePendingRecordingTx(ctx, tx, memory.PendingRecording{
 		DeviceID: deviceID, ProviderConversationID: providerID, ProviderRecordingID: providerID,
 		Title: name, SourceFile: name, SourceSHA256: sum, SourceBytes: written, DurationMS: info.DurationMS,
@@ -234,7 +247,7 @@ func (s *Service) Import(ctx context.Context, r io.Reader, filename string, size
 		return ImportResult{}, err
 	}
 	jobID, _, err := process.EnqueueTx(ctx, tx, process.Spec{
-		Stage:           "ingest",
+		Stage:           jobproto.StageIngest,
 		InputSnapshotID: conversationID,
 		IdempotencyKey:  "ingest|" + providerID + "|" + sum,
 		PayloadJSON:     string(payload),
@@ -243,8 +256,25 @@ func (s *Service) Import(ctx context.Context, r io.Reader, filename string, size
 	if err != nil {
 		return ImportResult{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	dir, err := os.Open(importsDir)
+	if err != nil {
 		return ImportResult{}, err
+	}
+	defer dir.Close()
+	if err := os.Rename(tmpName, audioAbs); err != nil {
+		return ImportResult{}, fmt.Errorf("ingest: store upload: %w", err)
+	}
+	// Flush the directory entry before allowing SQLite to persist a reference.
+	if err = dir.Sync(); err != nil {
+		tx.Rollback()
+	} else {
+		err = tx.Commit()
+	}
+	if err != nil {
+		// Cancellation or a rejected commit releases the writer lock. A
+		// concurrent retry may own this path by the time we reacquire it.
+		cleanup := s.removeUnownedImports(context.WithoutCancel(ctx), []string{filepath.Base(audioAbs)})
+		return ImportResult{}, errors.Join(err, cleanup)
 	}
 	return ImportResult{
 		ConversationID: conversationID, RecordingID: recordingID, JobID: jobID,
@@ -254,9 +284,9 @@ func (s *Service) Import(ctx context.Context, r io.Reader, filename string, size
 
 // existingImport reports whether the stable conversation already exists and
 // returns its queued ingest job id when one is present.
-func (s *Service) existingImport(ctx context.Context, conversationID, recordingID, sha string) (bool, string, error) {
+func existingImport(ctx context.Context, tx *sql.Tx, conversationID, recordingID, sha string) (bool, string, error) {
 	var bound string
-	err := s.db.QueryRowContext(ctx, `SELECT recording_id FROM conversations WHERE id=?`, conversationID).Scan(&bound)
+	err := tx.QueryRowContext(ctx, `SELECT recording_id FROM conversations WHERE id=?`, conversationID).Scan(&bound)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, "", nil
 	}
@@ -267,14 +297,14 @@ func (s *Service) existingImport(ctx context.Context, conversationID, recordingI
 		return false, "", fmt.Errorf("%w: conversation %s is bound to %s", memory.ErrImportConflict, conversationID, bound)
 	}
 	var storedSHA string
-	if err := s.db.QueryRowContext(ctx, `SELECT source_sha256 FROM recordings WHERE id=?`, recordingID).Scan(&storedSHA); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT source_sha256 FROM recordings WHERE id=?`, recordingID).Scan(&storedSHA); err != nil {
 		return false, "", err
 	}
 	if storedSHA != sha {
 		return false, "", fmt.Errorf("%w: same identity with different bytes", memory.ErrImportConflict)
 	}
 	var jobID string
-	err = s.db.QueryRowContext(ctx, `SELECT id FROM processing_jobs WHERE idempotency_key=?`, "ingest|import:"+sha[:32]+"|"+sha).Scan(&jobID)
+	err = tx.QueryRowContext(ctx, `SELECT id FROM processing_jobs WHERE idempotency_key=?`, "ingest|import:"+sha[:32]+"|"+sha).Scan(&jobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, "", nil
 	}
@@ -295,6 +325,7 @@ type rowQuerier interface {
 func barrierError(detail string) *Error {
 	return &Error{
 		Code:      audioanalysis.CodeBarrierBlocked,
+		Status:    409,
 		Message:   "录音已遗忘或档案已退役，回放拒绝",
 		Action:    "该录音已被永久遗忘，无需重新导入",
 		FatalFlag: true,
@@ -440,7 +471,7 @@ func (s *Service) RunIngestJob(ctx context.Context, job process.Job) (string, er
 		audioJobs[plan.capability] = jobID
 	}
 	asrJobID, _, err := process.EnqueueTx(ctx, tx, process.Spec{
-		Stage:           "asr",
+		Stage:           jobproto.StageASR,
 		InputSnapshotID: p.ConversationID,
 		IdempotencyKey:  "asr|" + p.ProviderRecordingID + "|" + p.SourceSHA256,
 		PayloadJSON:     string(payload),
@@ -475,10 +506,18 @@ func (s *Service) RunASRJob(ctx context.Context, job process.Job) (string, error
 	if p.ConversationID == "" || p.ProviderRecordingID == "" || p.PCMPath == "" {
 		return "", &Error{Code: "invalid_job_payload", Message: "asr job payload is incomplete", FatalFlag: true}
 	}
+	attempt := asrAttempt{service: s, job: &job, recordingID: p.ProviderRecordingID}
+	if err := attempt.check(ctx, s.db); err != nil {
+		return "", err
+	}
 	if s.trans == nil {
 		action := "设置 ASR_PROVIDER=doubao 并提供 VOLC_API_KEY"
 		switch s.provider {
-		case "ark", "qwen", "local":
+		case "whisper":
+			action = "确认 .venv-whisper 可用、Whisper 模型已下载且 GPU 显存足够后重试"
+		case "local":
+			action = "确认所选后端的 Python 环境可用、本地模型已下载且 GPU 显存足够后重试"
+		case "ark", "qwen":
 			action = "确认 .venv-asr 可用、本地模型已下载且 GPU 显存足够后重试"
 		}
 		return "", &Error{Code: "asr_unavailable", Message: "ASR provider is not configured", Action: action, FatalFlag: true}
@@ -487,7 +526,7 @@ func (s *Service) RunASRJob(ctx context.Context, job process.Job) (string, error
 	if err != nil {
 		return "", &Error{Code: "audio_source_missing", Message: "PCM 文件不可用", FatalFlag: true, Err: err}
 	}
-	meta := cloudsync.MetaBasis{
+	meta := asrprovider.MetaBasis{
 		DeviceID: p.DeviceID, RecordingID: p.ProviderRecordingID, ConversationID: p.ProviderConversationID,
 		Revision: s.revision, SourceAudioSHA256: p.SourceSHA256,
 	}
@@ -497,9 +536,9 @@ func (s *Service) RunASRJob(ctx context.Context, job process.Job) (string, error
 	if strings.TrimSpace(s.resource) != "" {
 		meta.ResourceID = new(s.resource)
 	}
-	chunker, chunked := s.trans.(cloudsync.ChunkTranscriber)
+	chunker, chunked := s.trans.(asrprovider.ChunkTranscriber)
 	if !chunked {
-		return s.runASRWholeFile(ctx, p, meta, pcmAbs)
+		return s.runASRWholeFile(ctx, attempt, meta, pcmAbs)
 	}
 	durationMS := p.DurationMS
 	if info, statErr := os.Stat(pcmAbs); statErr == nil && info.Size() > 0 {
@@ -511,7 +550,7 @@ func (s *Service) RunASRJob(ctx context.Context, job process.Job) (string, error
 	if planner, ok := s.trans.(interface{ WindowPlan() (int64, int64) }); ok {
 		windowMS, overlapMS = planner.WindowPlan()
 	}
-	plan, err := cloudsync.PlanWindows(durationMS, windowMS, overlapMS)
+	plan, err := asrprovider.PlanWindows(durationMS, windowMS, overlapMS)
 	if err != nil {
 		return "", &Error{Code: "asr_plan_failed", Message: "无法规划转写窗口", Action: "检查 --asr-window-ms/--asr-overlap-ms 配置", FatalFlag: true, Err: err}
 	}
@@ -532,7 +571,7 @@ func (s *Service) RunASRJob(ctx context.Context, job process.Job) (string, error
 		if want, ok := planned[index]; !ok || want != bounds {
 			return "", &Error{
 				Code: "asr_plan_mismatch", Message: "已提交窗口与当前窗口配置不一致",
-				Action:    "恢复原来的 --asr-window-ms/--asr-overlap-ms 后重试，或删除该录音后重新导入",
+				Action:    "恢复原来的 --asr-window-ms/--asr-overlap-ms，重启 Worker 后重试该失败任务；永久遗忘不能用于重新处理",
 				FatalFlag: true,
 			}
 		}
@@ -546,19 +585,18 @@ func (s *Service) RunASRJob(ctx context.Context, job process.Job) (string, error
 		}
 	}
 	coverage := unionCoverage(intervals)
+	const finished = `total_chunks=?, completed_chunks=?, coverage_ms=?, state='ingested', transcription_state='done', last_error=NULL`
 	if completed == len(plan) && len(plan) > 0 {
-		if _, err := s.db.ExecContext(ctx, `UPDATE sync_recordings SET total_chunks=?, completed_chunks=?, coverage_ms=?, state='ingested', transcription_state='done', last_error=NULL, updated_at=? WHERE recording_id=?`,
-			len(plan), completed, coverage, s.now().UnixMilli(), p.ProviderRecordingID); err != nil {
+		if err := attempt.update(ctx, finished, len(plan), completed, coverage); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("asr:%d", completed), nil
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE sync_recordings SET total_chunks=?, completed_chunks=?, coverage_ms=?, transcription_state='partial', last_error=NULL, updated_at=? WHERE recording_id=?`,
-		len(plan), completed, coverage, s.now().UnixMilli(), p.ProviderRecordingID); err != nil {
+	if err := attempt.update(ctx, `total_chunks=?, completed_chunks=?, coverage_ms=?, transcription_state='partial', last_error=NULL`, len(plan), completed, coverage); err != nil {
 		return "", err
 	}
 	err = chunker.TranscribeChunks(ctx, pcmAbs, meta, skip, func(result asrinput.Result) error {
-		if _, err := s.store.IngestTranscript(ctx, result); err != nil {
+		if err := attempt.ingest(ctx, result); err != nil {
 			return err
 		}
 		if index := windowIndex(result.Source.SegmentID); index > 0 {
@@ -567,21 +605,21 @@ func (s *Service) RunASRJob(ctx context.Context, job process.Job) (string, error
 		intervals = append(intervals, [2]int64{result.Source.SegmentOffsetMS, result.Source.SegmentOffsetMS + result.Source.SegmentDurationMS})
 		completed++
 		coverage = unionCoverage(intervals)
-		s.updateASRProgress(context.WithoutCancel(ctx), p.ProviderRecordingID, completed, coverage)
-		return nil
+		return attempt.update(ctx, `completed_chunks=?, coverage_ms=?`, completed, coverage)
 	})
 	if err != nil {
 		if ctx.Err() != nil {
 			// Cancellation keeps transcription_state='partial' so a restart
 			// resumes instead of treating committed windows as failed work.
-			return "", err
+			return "", ctx.Err()
 		}
-		s.markASRFailedWithProgress(context.WithoutCancel(ctx), p.ProviderRecordingID, completed, err)
+		if writeErr := attempt.markFailed(ctx, completed, err); writeErr != nil {
+			return "", writeErr
+		}
 		code, message, action := s.asrFailureDetails(err)
 		return "", &Error{Code: code, Message: message, Action: action, Err: err}
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE sync_recordings SET total_chunks=?, completed_chunks=?, coverage_ms=?, state='ingested', transcription_state='done', last_error=NULL, updated_at=? WHERE recording_id=?`,
-		len(plan), completed, coverage, s.now().UnixMilli(), p.ProviderRecordingID); err != nil {
+	if err := attempt.update(ctx, finished, len(plan), completed, coverage); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("asr:%d", completed), nil
@@ -589,23 +627,26 @@ func (s *Service) RunASRJob(ctx context.Context, job process.Job) (string, error
 
 // runASRWholeFile keeps the all-at-once path for providers without window
 // callbacks (doubao, fixture) and still records the progress projection.
-func (s *Service) runASRWholeFile(ctx context.Context, p asrPayload, meta cloudsync.MetaBasis, pcmAbs string) (string, error) {
+func (s *Service) runASRWholeFile(ctx context.Context, attempt asrAttempt, meta asrprovider.MetaBasis, pcmAbs string) (string, error) {
 	results, err := s.trans.Transcribe(ctx, pcmAbs, meta)
 	if err != nil {
-		s.markASRFailed(context.WithoutCancel(ctx), p.ProviderRecordingID, err)
+		if writeErr := attempt.update(ctx, `transcription_state='failed', last_error=?`, err.Error()); writeErr != nil {
+			return "", writeErr
+		}
 		code, message, action := s.asrFailureDetails(err)
 		return "", &Error{Code: code, Message: message, Action: action, Err: err}
 	}
 	intervals := make([][2]int64, 0, len(results))
 	for _, result := range results {
-		if _, err := s.store.IngestTranscript(ctx, result); err != nil {
-			s.markASRFailed(context.WithoutCancel(ctx), p.ProviderRecordingID, err)
+		if err := attempt.ingest(ctx, result); err != nil {
+			if writeErr := attempt.update(ctx, `transcription_state='failed', last_error=?`, err.Error()); writeErr != nil {
+				return "", writeErr
+			}
 			return "", &Error{Code: "ingest_failed", Message: "转写结果写入失败", Err: err}
 		}
 		intervals = append(intervals, [2]int64{result.Source.SegmentOffsetMS, result.Source.SegmentOffsetMS + result.Source.SegmentDurationMS})
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE sync_recordings SET state='ingested', transcription_state='done', total_chunks=?, completed_chunks=?, failed_chunks=0, coverage_ms=?, last_error=NULL, updated_at=? WHERE recording_id=?`,
-		len(results), len(results), unionCoverage(intervals), s.now().UnixMilli(), p.ProviderRecordingID); err != nil {
+	if err := attempt.update(ctx, `state='ingested', transcription_state='done', total_chunks=?, completed_chunks=?, failed_chunks=0, coverage_ms=?, last_error=NULL`, len(results), len(results), unionCoverage(intervals)); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("asr:%d", len(results)), nil
@@ -614,7 +655,7 @@ func (s *Service) runASRWholeFile(ctx context.Context, p asrPayload, meta clouds
 // asrFailureDetails maps a typed runner error onto an actionable message. The
 // code lands in processing_attempts.error_json and the UI action line.
 func (s *Service) asrFailureDetails(err error) (code, message, action string) {
-	var runner *cloudsync.RunnerError
+	var runner *asrprovider.RunnerError
 	if errors.As(err, &runner) {
 		switch runner.Code {
 		case "asr_oom":
@@ -626,7 +667,7 @@ func (s *Service) asrFailureDetails(err error) (code, message, action string) {
 		}
 	}
 	action = "检查 ASR 凭据与网络后重试"
-	if cloudsync.IsLocalProvider(s.provider) {
+	if asrprovider.IsLocalProvider(s.provider) {
 		action = "确认 .venv-asr 可用、本地模型已下载且 GPU 显存足够后重试"
 	}
 	return "asr_failed", "语音转写失败", action
@@ -696,31 +737,20 @@ func unionCoverage(intervals [][2]int64) int64 {
 	return total + current[1] - current[0]
 }
 
-func (s *Service) updateASRProgress(ctx context.Context, providerRecordingID string, completed int, coverage int64) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE sync_recordings SET completed_chunks=?, coverage_ms=?, updated_at=? WHERE recording_id=?`,
-		completed, coverage, s.now().UnixMilli(), providerRecordingID)
-}
-
-// markASRFailedWithProgress records a failed attempt without destroying the
+// markFailed records a failed attempt without destroying the
 // committed progress: any committed window means the recording is partial and
 // resumable, not failed. failed_chunks counts the window that broke the run.
-func (s *Service) markASRFailedWithProgress(ctx context.Context, providerRecordingID string, completed int, cause error) {
+func (a asrAttempt) markFailed(ctx context.Context, completed int, cause error) error {
 	state := "failed"
 	if completed > 0 {
 		state = "partial"
 	}
 	failedInc := ""
-	var runner *cloudsync.RunnerError
+	var runner *asrprovider.RunnerError
 	if errors.As(cause, &runner) && runner.Index > 0 {
 		failedInc = ", failed_chunks=failed_chunks+1"
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE sync_recordings SET transcription_state=?`+failedInc+`, last_error=?, updated_at=? WHERE recording_id=?`,
-		state, cause.Error(), s.now().UnixMilli(), providerRecordingID)
-}
-
-func (s *Service) markASRFailed(ctx context.Context, providerRecordingID string, cause error) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE sync_recordings SET transcription_state='failed', last_error=?, updated_at=? WHERE recording_id=?`,
-		cause.Error(), s.now().UnixMilli(), providerRecordingID)
+	return a.update(ctx, `transcription_state=?, last_error=?`+failedInc, state, cause.Error())
 }
 
 // resolve maps a stored relative audio path to an absolute file inside the

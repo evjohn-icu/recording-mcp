@@ -9,8 +9,13 @@ PROFILE=$1
 PORT=${2:-8788}
 PROFILES_ROOT=${3:-${RECORDING_PROFILES_ROOT:-$ROOT/data/profiles}}
 case "$PROFILE" in ''|*[!a-zA-Z0-9_-]*) echo "local-start: invalid profile name" >&2; exit 2;; esac
-case "$PORT" in ''|*[!0-9]*) echo "local-start: port must be numeric" >&2; exit 2;; esac
-if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then echo "local-start: port must be between 1 and 65535" >&2; exit 2; fi
+normalize_port() {
+  [[ $1 =~ ^0*([1-9][0-9]{0,4})$ ]] && (( BASH_REMATCH[1] <= 65535 )) || return 1
+  echo "${BASH_REMATCH[1]}"
+}
+PORT=$(normalize_port "$PORT") || { echo "local-start: port must be between 1 and 65535" >&2; exit 2; }
+WORKER_HEALTH_PORT=$(normalize_port "${WORKER_HEALTH_PORT:-$((PORT + 1))}") || { echo "local-start: invalid worker health port" >&2; exit 2; }
+if [ "$PORT" = "$WORKER_HEALTH_PORT" ]; then echo "local-start: listener ports must be distinct" >&2; exit 2; fi
 for binary in context-web context-worker; do
   if [ ! -x "$ROOT/bin/$binary" ]; then echo "local-start: missing bin/$binary; run make build first" >&2; exit 1; fi
 done
@@ -19,10 +24,25 @@ WORKER_PID=
 WEB_PID=
 cleanup() {
   trap - EXIT
-  [ -z "$WEB_PID" ] || kill "$WEB_PID" 2>/dev/null || true
-  [ -z "$WORKER_PID" ] || kill "$WORKER_PID" 2>/dev/null || true
-  [ -z "$WEB_PID" ] || wait "$WEB_PID" 2>/dev/null || true
-  [ -z "$WORKER_PID" ] || wait "$WORKER_PID" 2>/dev/null || true
+  trap '' INT TERM
+  local deadline=$((SECONDS + 5)) pid
+  local pids=()
+  for pid in "$WEB_PID" "$WORKER_PID"; do
+    if [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null; then pids+=("$pid"); fi
+  done
+  for pid in "${pids[@]}"; do
+    while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.1; done
+    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+  done
+  deadline=$((SECONDS + 2))
+  for pid in "${pids[@]}"; do
+    while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.1; done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "local-start: child $pid still present after KILL" >&2
+    else
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -82,6 +102,9 @@ if [ -n "${ASR_PYTHON:-}" ]; then WORKER_ARGS+=(--asr-python "$ASR_PYTHON"); WEB
 if [ -n "${ASR_SCRIPT:-}" ]; then WORKER_ARGS+=(--asr-script "$ASR_SCRIPT"); WEB_ARGS+=(--asr-script "$ASR_SCRIPT"); fi
 if [ -n "${ASR_DEVICE:-}" ]; then WORKER_ARGS+=(--asr-device "$ASR_DEVICE"); WEB_ARGS+=(--asr-device "$ASR_DEVICE"); fi
 if [ -n "${ASR_REVISION:-}" ]; then WORKER_ARGS+=(--asr-revision "$ASR_REVISION"); WEB_ARGS+=(--asr-revision "$ASR_REVISION"); fi
+if [ -n "${ASR_DTYPE:-}" ]; then WORKER_ARGS+=(--asr-dtype "$ASR_DTYPE"); WEB_ARGS+=(--asr-dtype "$ASR_DTYPE"); fi
+if [ -n "${ASR_LANGUAGE:-}" ]; then WORKER_ARGS+=(--asr-language "$ASR_LANGUAGE"); WEB_ARGS+=(--asr-language "$ASR_LANGUAGE"); fi
+if [ -n "${AUDIO_ANALYSIS_CONFIG:-}" ]; then WORKER_ARGS+=(--audio-analysis-config "$AUDIO_ANALYSIS_CONFIG"); WEB_ARGS+=(--audio-analysis-config "$AUDIO_ANALYSIS_CONFIG"); fi
 if [ -n "${ASR_TIMEOUT:-}" ]; then WORKER_ARGS+=(--asr-timeout "$ASR_TIMEOUT"); fi
 if [ -n "${ASR_LOAD_TIMEOUT:-}" ]; then WORKER_ARGS+=(--asr-load-timeout "$ASR_LOAD_TIMEOUT"); fi
 if [ -n "${ASR_WINDOW_TIMEOUT:-}" ]; then WORKER_ARGS+=(--asr-window-timeout "$ASR_WINDOW_TIMEOUT"); fi
@@ -98,7 +121,8 @@ if [ -n "${WORLDLINE_DECISION_MODEL:-}" ]; then WORKER_ARGS+=(--worldline-decisi
 if [ -n "${WORLDLINE_DECISION_URL:-}" ]; then WEB_ARGS+=(--worldline-decision-url "$WORLDLINE_DECISION_URL"); fi
 if [ -n "${WORLDLINE_DECISION_MODEL:-}" ]; then WEB_ARGS+=(--worldline-decision-model "$WORLDLINE_DECISION_MODEL"); fi
 if [ -n "${WORLDLINE_EVENTS_DB:-}" ]; then WORKER_ARGS+=(--worldline-events-db "$WORLDLINE_EVENTS_DB"); fi
-WORKER_ARGS+=(--health-addr "127.0.0.1:${WORKER_HEALTH_PORT:-$((PORT + 1))}")
+WORKER_ARGS+=(--health-addr "127.0.0.1:$WORKER_HEALTH_PORT")
+if [ -n "${LOCAL_GPU_WORKER_ID:-}" ]; then WORKER_ARGS+=(--worker-id "$LOCAL_GPU_WORKER_ID"); fi
 "$ROOT/bin/context-worker" "${WORKER_ARGS[@]}" &
 WORKER_PID=$!
 "$ROOT/bin/context-web" "${WEB_ARGS[@]}" &
@@ -108,5 +132,12 @@ EXITED_PID=
 wait -n -p EXITED_PID "$WEB_PID" "$WORKER_PID"
 STATUS=$?
 set -e
-if [ "$EXITED_PID" = "$WORKER_PID" ]; then echo "local-start: processing worker exited (status $STATUS)" >&2; else echo "local-start: web server exited (status $STATUS)" >&2; fi
+if [ "${EXITED_PID:-}" = "$WORKER_PID" ]; then
+  WORKER_PID=
+  echo "local-start: processing worker exited (status $STATUS)" >&2
+else
+  if [ "${EXITED_PID:-}" = "$WEB_PID" ]; then WEB_PID=; fi
+  echo "local-start: web/worker stopped (status $STATUS)" >&2
+fi
+if [ "$STATUS" -eq 0 ]; then STATUS=1; fi
 exit "$STATUS"

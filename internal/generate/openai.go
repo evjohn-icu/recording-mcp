@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 )
@@ -46,9 +45,7 @@ type chatResponse struct {
 			Content string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
+	Error *struct{} `json:"error"`
 }
 
 // wireCandidates is the strict-JSON object the model is asked to emit.
@@ -77,19 +74,19 @@ const systemPrompt = `你是记忆候选抽取器。请阅读用户提供的会�
 - interpretation_note 可留空字符串。
 若没有可抽取的记忆，输出 {"candidates":[]}。`
 
-// Generate implements Generator. A non-2xx status or a body that is not valid
-// JSON in the expected shape returns an error carrying a response snippet.
+// Generate implements Generator. Response errors carry diagnostic metadata.
 func (c *OpenAICompat) Generate(ctx context.Context, state string, evidenceTurnIDs []string) ([]Draft, string, error) {
 	if c == nil {
 		return nil, "", errors.New("generate: nil OpenAICompat")
 	}
-	content, err := ChatCompletion(ctx, ChatConfig{Endpoint: c.Endpoint, APIKey: c.APIKey, Model: c.Model, Temperature: c.Temperature, HTTPClient: c.HTTPClient}, systemPrompt, userPrompt(state, evidenceTurnIDs))
+	var meta responseMetadata
+	content, err := meta.chatCompletion(ctx, ChatConfig{Endpoint: c.Endpoint, APIKey: c.APIKey, Model: c.Model, Temperature: c.Temperature, HTTPClient: c.HTTPClient}, systemPrompt, userPrompt(state, evidenceTurnIDs))
 	if err != nil {
 		return nil, "", err
 	}
 	var parsed wireCandidates
 	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
-		return nil, "", fmt.Errorf("generate: decode candidates: %w: %s", err, snippet([]byte(content)))
+		return nil, "", meta.failure("decode_candidates", err)
 	}
 	drafts := make([]Draft, 0, len(parsed.Candidates))
 	for _, cand := range parsed.Candidates {
@@ -140,15 +137,4 @@ func stripJSONFence(s string) string {
 		t = t[:i]
 	}
 	return strings.TrimSpace(t)
-}
-
-// snippet returns a bounded, whitespace-trimmed excerpt of a response body for
-// error messages.
-func snippet(data []byte) string {
-	const limit = 512
-	t := strings.TrimSpace(string(data))
-	if len(t) > limit {
-		t = t[:limit] + "..."
-	}
-	return t
 }

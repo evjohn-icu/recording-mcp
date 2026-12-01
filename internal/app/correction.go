@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 
 	"recordingmcp/internal/asrinput"
@@ -37,94 +36,76 @@ func (s *Service) ListSpeakerBindings(ctx context.Context, recordingID, speakerS
 	return s.Store.ListSpeakerBindings(ctx, recordingID, speakerScopedID)
 }
 
-// ProposeSpeakerBinding only accepts evidence turns from the active transcript
-// revision. Speaker identities remain recording- and revision-scoped.
-func (s *Service) ProposeSpeakerBinding(ctx context.Context, recordingID, speakerScopedID, transcriptRevision string, evidenceTurnIDs []string, model string) (memory.SpeakerBinding, error) {
-	if err := s.requireActiveSpeakerEvidence(ctx, recordingID, transcriptRevision, speakerScopedID, evidenceTurnIDs); err != nil {
-		return memory.SpeakerBinding{}, err
+// speakerEvidenceError maps the store's evidence conflict onto the
+// transport-neutral 409 the HTTP layer has always returned for speaker
+// evidence outside the active transcript revision. Other errors pass through
+// unchanged.
+func speakerEvidenceError(err error, message string) error {
+	var conflict *memory.SpeakerEvidenceConflictError
+	if errors.As(err, &conflict) {
+		return &Error{Code: "transcript_revision_conflict", Status: 409, Message: message}
 	}
-	return s.Store.ProposeSpeakerBinding(ctx, recordingID, speakerScopedID, transcriptRevision, evidenceTurnIDs, model)
+	return err
+}
+
+// ProposeSpeakerBinding validates the proposal's input shape and hands the
+// evidence invariants to the store, which enforces them in the same
+// transaction that writes the binding: evidence must be non-empty and every
+// cited turn must belong to the recording's active transcript revision under
+// the proposed label. Speaker identities remain recording- and revision-scoped.
+func (s *Service) ProposeSpeakerBinding(ctx context.Context, recordingID, speakerScopedID, transcriptRevision string, evidenceTurnIDs []string, model string) (memory.SpeakerBinding, error) {
+	if strings.TrimSpace(recordingID) == "" || strings.TrimSpace(transcriptRevision) == "" || strings.TrimSpace(speakerScopedID) == "" || len(evidenceTurnIDs) == 0 {
+		return memory.SpeakerBinding{}, validationError("recording_id, transcript_revision, speaker_scoped_id and evidence_turn_ids are required")
+	}
+	binding, err := s.Store.ProposeSpeakerBinding(ctx, recordingID, speakerScopedID, transcriptRevision, evidenceTurnIDs, model)
+	if err != nil {
+		return memory.SpeakerBinding{}, speakerEvidenceError(err, "speaker evidence is not in the requested active transcript revision")
+	}
+	return binding, nil
 }
 
 func (s *Service) ConfirmSpeakerBinding(ctx context.Context, bindingID, personID, reviewer string) (memory.SpeakerBinding, error) {
-	if err := s.requireActiveBinding(ctx, bindingID); err != nil {
-		return memory.SpeakerBinding{}, err
+	if strings.TrimSpace(bindingID) == "" {
+		return memory.SpeakerBinding{}, validationError("binding_id is required")
 	}
-	return s.Store.ConfirmSpeakerBinding(ctx, bindingID, personID, reviewer)
+	binding, err := s.Store.ConfirmSpeakerBinding(ctx, bindingID, personID, reviewer)
+	if err != nil {
+		return memory.SpeakerBinding{}, s.reviewBindingError(err)
+	}
+	return binding, nil
 }
 
 func (s *Service) RejectSpeakerBinding(ctx context.Context, bindingID, reviewer, note string) (memory.SpeakerBinding, error) {
-	if err := s.requireActiveBinding(ctx, bindingID); err != nil {
-		return memory.SpeakerBinding{}, err
+	if strings.TrimSpace(bindingID) == "" {
+		return memory.SpeakerBinding{}, validationError("binding_id is required")
 	}
-	return s.Store.RejectSpeakerBinding(ctx, bindingID, reviewer, note)
+	binding, err := s.Store.RejectSpeakerBinding(ctx, bindingID, reviewer, note)
+	if err != nil {
+		return memory.SpeakerBinding{}, s.reviewBindingError(err)
+	}
+	return binding, nil
 }
 
 func (s *Service) RevokeSpeakerBinding(ctx context.Context, bindingID, reviewer, note string) (memory.SpeakerBinding, error) {
-	if err := s.requireActiveBinding(ctx, bindingID); err != nil {
-		return memory.SpeakerBinding{}, err
-	}
-	return s.Store.RevokeSpeakerBinding(ctx, bindingID, reviewer, note)
-}
-
-func (s *Service) requireActiveSpeakerEvidence(ctx context.Context, recordingID, revision, label string, turnIDs []string) error {
-	if strings.TrimSpace(recordingID) == "" || strings.TrimSpace(revision) == "" || strings.TrimSpace(label) == "" || len(turnIDs) == 0 {
-		return validationError("recording_id, transcript_revision, speaker_scoped_id and evidence_turn_ids are required")
-	}
-	for _, id := range turnIDs {
-		var count int
-		err := s.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM turns t
-			JOIN attachment_turns at ON at.turn_id=t.id
-			JOIN source_attachments a ON a.id=at.attachment_id
-			WHERE t.id=? AND t.recording_id=? AND t.speaker_scoped_id=? AND a.active=1 AND a.transcript_revision=?`,
-			id, recordingID, label, revision).Scan(&count)
-		if err != nil {
-			return err
-		}
-		if count != 1 {
-			return &Error{Code: "transcript_revision_conflict", Status: 409, Message: "speaker evidence is not in the requested active transcript revision"}
-		}
-	}
-	return nil
-}
-
-func (s *Service) requireActiveBinding(ctx context.Context, bindingID string) error {
 	if strings.TrimSpace(bindingID) == "" {
-		return validationError("binding_id is required")
+		return memory.SpeakerBinding{}, validationError("binding_id is required")
 	}
-	var recordingID, label string
-	err := s.Store.DB().QueryRowContext(ctx, `SELECT recording_id,speaker_scoped_id FROM speaker_bindings WHERE id=?`, bindingID).Scan(&recordingID, &label)
+	binding, err := s.Store.RevokeSpeakerBinding(ctx, bindingID, reviewer, note)
+	if err != nil {
+		return memory.SpeakerBinding{}, s.reviewBindingError(err)
+	}
+	return binding, nil
+}
+
+// reviewBindingError maps the store's review rejections onto their
+// transport-neutral errors: an unknown binding is 404 and evidence outside the
+// binding's active transcript revision is the usual 409 conflict. Everything
+// else passes through. The store owns the rules themselves (status machine,
+// label currency, evidence currency) inside its transaction, so MCP and HTTP
+// share one rule set.
+func (s *Service) reviewBindingError(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return notFoundError("speaker binding not found")
 	}
-	if err != nil {
-		return err
-	}
-	bindings, err := s.Store.ListSpeakerBindings(ctx, recordingID, label)
-	if err != nil {
-		return err
-	}
-	for _, b := range bindings {
-		if b.ID != bindingID {
-			continue
-		}
-		if b.TranscriptRevision == "" || len(b.EvidenceTurnIDs) == 0 {
-			return fmt.Errorf("speaker binding lacks revision-scoped evidence")
-		}
-		for _, id := range b.EvidenceTurnIDs {
-			var count int
-			if err := s.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM turns t
-				JOIN attachment_turns at ON at.turn_id=t.id
-				JOIN source_attachments a ON a.id=at.attachment_id
-				WHERE t.id=? AND t.recording_id=? AND t.speaker_scoped_id=? AND a.active=1 AND a.transcript_revision=?`,
-				id, recordingID, label, b.TranscriptRevision).Scan(&count); err != nil {
-				return err
-			}
-			if count != 1 {
-				return &Error{Code: "transcript_revision_conflict", Status: 409, Message: "speaker binding evidence belongs to a superseded transcript revision"}
-			}
-		}
-		return nil
-	}
-	return notFoundError("speaker binding not found")
+	return speakerEvidenceError(err, "speaker binding evidence belongs to a superseded transcript revision")
 }

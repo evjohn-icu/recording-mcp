@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/asrinput"
+	"recordingmcp/internal/retention"
 )
 
 // ForgetRequest is the preview-bound request to permanently erase local data.
@@ -323,52 +324,53 @@ func queryDigest(ctx context.Context, q queryer, h interface{ Write([]byte) (int
 
 func forgetStateHash(ctx context.Context, q queryer, conversationID string) (string, error) {
 	h := sha256.New()
-	queries := []struct{ label, sql string }{
-		{"conversation", `SELECT * FROM conversations WHERE id=?`},
-		{"recordings", `SELECT * FROM recordings WHERE conversation_id=? ORDER BY id`},
-		{"turns", `SELECT * FROM turns WHERE conversation_id=? ORDER BY id`},
-		{"attachments", `SELECT * FROM source_attachments WHERE conversation_id=? ORDER BY id`},
-		{"notes", `SELECT * FROM notes WHERE conversation_id=? ORDER BY id`},
-		{"highlights", `SELECT * FROM memory_highlights WHERE conversation_id=? ORDER BY id`},
-		{"consolidations", `SELECT c.id,c.request_json,c.version,c.auto_maintain,c.result_snapshot_id,c.result_json,c.result_fingerprint,c.model,c.last_enqueued_fingerprint,c.last_job_id FROM consolidations c WHERE ` + consolidationConversationScope + ` ORDER BY c.id`},
-		{"consolidation_sources", `SELECT cs.* FROM consolidation_sources cs JOIN consolidations c ON c.id=cs.registration_id WHERE ` + consolidationConversationScope + ` ORDER BY cs.registration_id,cs.kind,cs.source_id`},
-		{"consolidation_requests", `SELECT cr.* FROM consolidation_requests cr JOIN consolidations c ON c.id=cr.registration_id WHERE ` + consolidationConversationScope + ` ORDER BY cr.registration_id,cr.request_id`},
-		{"consolidation_jobs", `SELECT j.id,j.payload_json FROM processing_jobs j JOIN consolidation_requests cr ON cr.job_id=j.id JOIN consolidations c ON c.id=cr.registration_id WHERE ` + consolidationConversationScope + ` ORDER BY j.id`},
-		{"consolidation_attempts", `SELECT a.id,a.error_json,a.result_ref,a.usage_json FROM processing_attempts a JOIN consolidation_requests cr ON cr.job_id=a.job_id JOIN consolidations c ON c.id=cr.registration_id WHERE ` + consolidationConversationScope + ` ORDER BY a.id`},
-		{"highlight_requests", `SELECT request_id,conversation_id,recording_id,anchor_kind,start_ms,end_ms,turn_id,payload_sha256,highlight_id,status,created_at_ms FROM memory_highlight_requests WHERE conversation_id=? ORDER BY request_id`},
-		{"note_evidence", `SELECT ne.* FROM note_evidence ne JOIN notes n ON n.id=ne.note_id WHERE n.conversation_id=? ORDER BY ne.note_id,ne.turn_id`},
-		{"history", `SELECT * FROM annotation_history WHERE conversation_id=? ORDER BY annotation_version`},
-		{"candidates", `SELECT * FROM memory_candidates WHERE conversation_id=? ORDER BY id`},
-		{"publication_runs", `SELECT * FROM publication_runs WHERE conversation_id=? ORDER BY id`},
-		{"embeddings", `SELECT * FROM memory_embeddings WHERE conversation_id=? ORDER BY kind,artifact_id,provider_id,model_id`},
-		{"analysis", `SELECT * FROM analysis_coverage WHERE conversation_id=? ORDER BY turn_id,processor_version`},
-		{"topic_conversations", `SELECT * FROM topic_conversations WHERE conversation_id=? ORDER BY topic_id`},
-		{"turn_topics", `SELECT tt.* FROM turn_topics tt JOIN turns t ON t.id=tt.turn_id WHERE t.conversation_id=? ORDER BY tt.turn_id,tt.topic_id`},
-		{"speaker_bindings", `SELECT * FROM speaker_bindings WHERE recording_id IN (SELECT id FROM recordings WHERE conversation_id=?) ORDER BY id`},
-		{"speaker_events", `SELECT e.* FROM speaker_binding_events e JOIN speaker_bindings b ON b.id=e.binding_id WHERE b.recording_id IN (SELECT id FROM recordings WHERE conversation_id=?) ORDER BY e.id`},
-		{"links", `SELECT * FROM memory_links WHERE from_id IN (SELECT id FROM turns WHERE conversation_id=? UNION SELECT id FROM notes WHERE conversation_id=?) OR to_id IN (SELECT id FROM turns WHERE conversation_id=? UNION SELECT id FROM notes WHERE conversation_id=?) ORDER BY id`},
-		{"jobs", `SELECT j.id,j.stage,j.input_snapshot_id,j.idempotency_key,j.payload_json FROM processing_jobs j WHERE ` + forgetJobScope("j") + ` ORDER BY j.id`},
-		{"attempts", `SELECT a.id,a.job_id,a.attempt,a.error_json,a.result_ref,a.usage_json FROM processing_attempts a JOIN processing_jobs j ON j.id=a.job_id WHERE ` + forgetJobScope("j") + ` ORDER BY a.id`},
-		{"decision_runs", `SELECT * FROM decision_runs WHERE input_snapshot_id IN (SELECT id FROM source_attachments WHERE conversation_id=?) OR input_snapshot_id=? OR job_id IN (SELECT j.id FROM processing_jobs j WHERE ` + forgetJobScope("j") + `) ORDER BY id`},
-		{"sync_recordings", `SELECT * FROM sync_recordings WHERE recording_id IN (SELECT json_extract(source_json,'$.recording_id') FROM source_attachments WHERE conversation_id=?) ORDER BY recording_id`},
-		{"sync_events", `SELECT * FROM sync_events WHERE recording_id IN (SELECT json_extract(source_json,'$.recording_id') FROM source_attachments WHERE conversation_id=?) ORDER BY event_id`},
-		{"sync_chunks", `SELECT * FROM sync_chunks WHERE recording_id IN (SELECT json_extract(source_json,'$.recording_id') FROM source_attachments WHERE conversation_id=?) ORDER BY recording_id,seq`},
+	queries := []retention.DigestQuery{
+		{Label: "conversation", SQL: `SELECT * FROM conversations WHERE id=?`},
+		{Label: "recordings", SQL: `SELECT * FROM recordings WHERE conversation_id=? ORDER BY id`},
+		{Label: "turns", SQL: `SELECT * FROM turns WHERE conversation_id=? ORDER BY id`},
+		{Label: "attachments", SQL: `SELECT * FROM source_attachments WHERE conversation_id=? ORDER BY id`},
+		{Label: "notes", SQL: `SELECT * FROM notes WHERE conversation_id=? ORDER BY id`},
+		{Label: "highlights", SQL: `SELECT * FROM memory_highlights WHERE conversation_id=? ORDER BY id`},
 	}
+	queries = append(queries, retention.ConsolidationDigestQueries()...)
+	queries = append(queries,
+		retention.DigestQuery{Label: "highlight_requests", SQL: `SELECT request_id,conversation_id,recording_id,anchor_kind,start_ms,end_ms,turn_id,payload_sha256,highlight_id,status,created_at_ms FROM memory_highlight_requests WHERE conversation_id=? ORDER BY request_id`},
+		retention.DigestQuery{Label: "note_evidence", SQL: `SELECT ne.* FROM note_evidence ne JOIN notes n ON n.id=ne.note_id WHERE n.conversation_id=? ORDER BY ne.note_id,ne.turn_id`},
+		retention.DigestQuery{Label: "history", SQL: `SELECT * FROM annotation_history WHERE conversation_id=? ORDER BY annotation_version`},
+		retention.DigestQuery{Label: "candidates", SQL: `SELECT * FROM memory_candidates WHERE conversation_id=? ORDER BY id`},
+		retention.DigestQuery{Label: "publication_runs", SQL: `SELECT * FROM publication_runs WHERE conversation_id=? ORDER BY id`},
+		retention.DigestQuery{Label: "embeddings", SQL: `SELECT * FROM memory_embeddings WHERE conversation_id=? ORDER BY kind,artifact_id,provider_id,model_id`},
+		retention.DigestQuery{Label: "analysis", SQL: `SELECT * FROM analysis_coverage WHERE conversation_id=? ORDER BY turn_id,processor_version`},
+		retention.DigestQuery{Label: "topic_conversations", SQL: `SELECT * FROM topic_conversations WHERE conversation_id=? ORDER BY topic_id`},
+		retention.DigestQuery{Label: "turn_topics", SQL: `SELECT tt.* FROM turn_topics tt JOIN turns t ON t.id=tt.turn_id WHERE t.conversation_id=? ORDER BY tt.turn_id,tt.topic_id`},
+		retention.DigestQuery{Label: "speaker_bindings", SQL: `SELECT * FROM speaker_bindings WHERE recording_id IN (SELECT id FROM recordings WHERE conversation_id=?) ORDER BY id`},
+		retention.DigestQuery{Label: "speaker_events", SQL: `SELECT e.* FROM speaker_binding_events e JOIN speaker_bindings b ON b.id=e.binding_id WHERE b.recording_id IN (SELECT id FROM recordings WHERE conversation_id=?) ORDER BY e.id`},
+	)
+	queries = append(queries, retention.AudioDigestQueries()...)
+	queries = append(queries,
+		retention.DigestQuery{Label: "links", SQL: `SELECT * FROM memory_links WHERE from_id IN (SELECT id FROM turns WHERE conversation_id=? UNION SELECT id FROM notes WHERE conversation_id=?) OR to_id IN (SELECT id FROM turns WHERE conversation_id=? UNION SELECT id FROM notes WHERE conversation_id=?) ORDER BY id`},
+		retention.DigestQuery{Label: "jobs", SQL: `SELECT j.id,j.stage,j.input_snapshot_id,j.idempotency_key,j.payload_json FROM processing_jobs j WHERE ` + forgetJobScope("j") + ` ORDER BY j.id`},
+		retention.DigestQuery{Label: "attempts", SQL: `SELECT a.id,a.job_id,a.attempt,a.error_json,a.result_ref,a.usage_json FROM processing_attempts a JOIN processing_jobs j ON j.id=a.job_id WHERE ` + forgetJobScope("j") + ` ORDER BY a.id`},
+		retention.DigestQuery{Label: "decision_runs", SQL: `SELECT * FROM decision_runs WHERE input_snapshot_id IN (SELECT id FROM source_attachments WHERE conversation_id=?) OR input_snapshot_id=? OR job_id IN (SELECT j.id FROM processing_jobs j WHERE ` + forgetJobScope("j") + `) ORDER BY id`},
+		retention.DigestQuery{Label: "sync_recordings", SQL: `SELECT * FROM sync_recordings WHERE recording_id IN (SELECT json_extract(source_json,'$.recording_id') FROM source_attachments WHERE conversation_id=?) ORDER BY recording_id`},
+		retention.DigestQuery{Label: "sync_events", SQL: `SELECT * FROM sync_events WHERE recording_id IN (SELECT json_extract(source_json,'$.recording_id') FROM source_attachments WHERE conversation_id=?) ORDER BY event_id`},
+		retention.DigestQuery{Label: "sync_chunks", SQL: `SELECT * FROM sync_chunks WHERE recording_id IN (SELECT json_extract(source_json,'$.recording_id') FROM source_attachments WHERE conversation_id=?) ORDER BY recording_id,seq`},
+	)
 	for _, item := range queries {
 		args := []any{conversationID}
-		if strings.Count(item.sql, "?") > 1 {
-			for len(args) < strings.Count(item.sql, "?") {
+		if strings.Count(item.SQL, "?") > 1 {
+			for len(args) < strings.Count(item.SQL, "?") {
 				args = append(args, conversationID)
 			}
 		}
-		if item.label == "jobs" || item.label == "attempts" || item.label == "decision_runs" {
-			args = make([]any, strings.Count(item.sql, "?"))
+		if item.Label == "jobs" || item.Label == "attempts" || item.Label == "decision_runs" {
+			args = make([]any, strings.Count(item.SQL, "?"))
 			for i := range args {
 				args[i] = conversationID
 			}
 		}
-		if err := queryDigest(ctx, q, h, item.label, item.sql, args...); err != nil {
-			return "", fmt.Errorf("forget digest %s: %w", item.label, err)
+		if err := queryDigest(ctx, q, h, item.Label, item.SQL, args...); err != nil {
+			return "", fmt.Errorf("forget digest %s: %w", item.Label, err)
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -740,7 +742,7 @@ func (s *Store) MarkForgetFileDone(ctx context.Context, tombstoneID, path string
 		return err
 	}
 	if n == 0 {
-		return errors.New("forget file manifest entry not found")
+		return ErrForgetFileNotFound
 	}
 	return nil
 }
@@ -874,56 +876,6 @@ func (s *Store) IsAINoteSuppressed(ctx context.Context, recordingID, sourceSegme
 
 // ---- resumable DB redaction implementation ----
 
-// purgeAudioAnalysis deletes every audio-analysis row and every audio job of
-// the affected recordings. The recording range is selected once by the caller
-// (selectedRecordingIDs inside the redaction transaction) and passed in. The
-// audio job rows are deleted outright — including completed runs and legacy
-// jobs without a run — together with their attempts, retry requests and
-// dependency edges, so no idempotency key, input snapshot or lease metadata
-// survives the forget. Non-audio jobs keep the scrub treatment of
-// scrubJobs/scrubAttempts.
-func purgeAudioAnalysis(ctx context.Context, tx *sql.Tx, recordingIDs []string) error {
-	if len(recordingIDs) == 0 {
-		return nil
-	}
-	jobIDs, err := idsFromQuery(ctx, tx,
-		`SELECT id FROM processing_jobs WHERE input_snapshot_id IN (`+placeholders(recordingIDs)+`) AND stage LIKE 'audio\_%' ESCAPE '\'`,
-		stringsToAny(recordingIDs)...)
-	if err != nil {
-		return err
-	}
-	jobIDs = uniqueStrings(jobIDs)
-	// Dependencies first: the edge rows reference the job rows that are
-	// deleted below, in both the parent and the child direction.
-	for _, jobID := range jobIDs {
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM processing_job_dependencies WHERE job_id=? OR dependency_id=?`, jobID, jobID); err != nil {
-			return err
-		}
-	}
-	// Audio heads, runs, events and speaker vectors reference the job rows, so
-	// they are removed before the job rows themselves. A turn-level forget is
-	// deliberately conservative: the whole recording's acoustic analysis is
-	// invalidated and its vectors are deleted.
-	for _, recordingID := range recordingIDs {
-		if err := purgeAudioAnalysisTx(ctx, tx, recordingID); err != nil {
-			return err
-		}
-	}
-	for _, jobID := range jobIDs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM processing_retry_requests WHERE job_id=?`, jobID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM processing_attempts WHERE job_id=?`, jobID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM processing_jobs WHERE id=?`, jobID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (s *Store) redactForgetDatabase(ctx context.Context, tombstoneID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -989,7 +941,7 @@ func (s *Store) redactForgetDatabase(ctx context.Context, tombstoneID string) er
 	if err != nil {
 		return err
 	}
-	consolidationJobIDs, err := invalidateConsolidationsForSources(ctx, tx, turnIDs, noteIDs, time.Now())
+	consolidationJobIDs, err := retention.InvalidateConsolidationsForSourcesTx(ctx, tx, turnIDs, noteIDs, time.Now())
 	if err != nil {
 		return err
 	}
@@ -1074,7 +1026,7 @@ func (s *Store) redactForgetDatabase(ctx context.Context, tombstoneID string) er
 	// they are removed here before the remaining job rows are scrubbed. The
 	// affected range is exactly the forget's recording selection; unrelated
 	// recordings of the conversation keep their analysis.
-	if err := purgeAudioAnalysis(ctx, tx, recordingIDs); err != nil {
+	if err := retention.PurgeAudioAnalysisTx(ctx, tx, recordingIDs); err != nil {
 		return err
 	}
 	if err := scrubJobs(ctx, tx, jobIDs); err != nil {
@@ -1849,7 +1801,7 @@ func (s *Store) suppressNote(ctx context.Context, conversationID, noteID, expect
 			return err
 		}
 	}
-	consolidationJobIDs, err := invalidateConsolidationsForSources(ctx, tx, nil, []string{noteID}, time.Now())
+	consolidationJobIDs, err := retention.InvalidateConsolidationsForSourcesTx(ctx, tx, nil, []string{noteID}, time.Now())
 	if err != nil {
 		return err
 	}
@@ -1897,28 +1849,4 @@ func (s *Store) suppressNote(ctx context.Context, conversationID, noteID, expect
 		return err
 	}
 	return tx.Commit()
-}
-
-// purgeAudioAnalysisTx removes every audio-analysis row of one recording,
-// dependencies first. Speaker vectors live in their own table and are deleted
-// with the events.
-func purgeAudioAnalysisTx(ctx context.Context, tx *sql.Tx, recordingID string) error {
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM audio_speaker_embeddings WHERE event_id IN (
-		   SELECT e.id FROM audio_analysis_events e JOIN audio_analysis_runs r ON r.id=e.run_id WHERE r.recording_id=?)`,
-		recordingID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM audio_analysis_events WHERE run_id IN (SELECT id FROM audio_analysis_runs WHERE recording_id=?)`,
-		recordingID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM audio_analysis_heads WHERE recording_id=?`, recordingID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM audio_analysis_runs WHERE recording_id=?`, recordingID); err != nil {
-		return err
-	}
-	return nil
 }

@@ -14,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
+	"recordingmcp/internal/memorylink"
 	"recordingmcp/internal/process"
 	"recordingmcp/internal/semantic"
 	"recordingmcp/internal/worker"
@@ -38,7 +40,6 @@ type CurateHandler struct {
 	Command          string        // shell command; empty means curation is skipped
 	Timeout          time.Duration // 0 uses defaultCuratorTimeout
 	Model            string        // recorded in memory_links.model
-	ProcessorVersion string
 	Semantic         semantic.SemanticRetriever
 }
 
@@ -54,10 +55,7 @@ func (h *CurateHandler) Execute(ctx context.Context, job process.Job) (string, e
 	if h.DB == nil {
 		return "", errors.New("pipeline: CurateHandler.DB is required")
 	}
-	var payload struct {
-		ConversationID    string `json:"conversation_id"`
-		AnnotationVersion string `json:"annotation_version"`
-	}
+	var payload jobproto.CuratePayload
 	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
 		return "", fmt.Errorf("pipeline: decode curate payload: %w", err)
 	}
@@ -98,7 +96,7 @@ func (h *CurateHandler) Execute(ctx context.Context, job process.Job) (string, e
 		return "", err
 	}
 
-	proposals, err := DecodeProposalFile(filepath.Join(workDir, "proposals.json"))
+	proposals, err := memorylink.DecodeProposalFile(filepath.Join(workDir, "proposals.json"))
 	if err != nil {
 		return "", fmt.Errorf("pipeline: read curator proposals: %w (command output: %s)", err, output)
 	}
@@ -152,23 +150,23 @@ func (h *CurateHandler) Execute(ctx context.Context, job process.Job) (string, e
 			}
 		}
 	}
-	validated, err := validateTopicLinks(ctx, tx, proposals)
+	validated, err := memorylink.ValidateTopicLinks(ctx, tx, proposals)
 	if err != nil {
 		return "", fmt.Errorf("pipeline: validate curator proposals: %w", err)
 	}
 	accepted := 0
 	for _, v := range validated {
-		if v.Status == linkStatusValidated {
+		if v.Status == memorylink.LinkStatusValidated {
 			accepted++
 		}
 	}
-	stored, err := insertLinksTx(ctx, tx, h.Model, validated, time.Now())
+	stored, err := memorylink.InsertLinksTx(ctx, tx, h.Model, validated, time.Now())
 	if err != nil {
 		return "", fmt.Errorf("pipeline: store curator proposals: %w", err)
 	}
 	written := 0
 	for _, l := range stored {
-		if l.Outcome == LinkInserted || l.Outcome == LinkRefreshed {
+		if l.Outcome == memorylink.LinkInserted || l.Outcome == memorylink.LinkRefreshed {
 			written++
 		}
 	}
@@ -221,6 +219,15 @@ func (h *CurateHandler) runCurator(ctx context.Context, input CuratorInput) (str
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, "sh", "-c", h.Command)
+	// The command may spawn children of its own (MCP clients under
+	// scripts/run-curator.sh): killing the shell alone would orphan them with
+	// the output pipes inherited, and Run would wait for pipe EOF past the
+	// deadline. Put the shell in its own process group so cancellation kills
+	// the whole tree, and bound Wait so even an escaped pipe holder cannot
+	// stall the handler indefinitely.
+	cmd.SysProcAttr = curatorSysProcAttr()
+	cmd.Cancel = func() error { return killCuratorProcessTree(cmd) }
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = append(os.Environ(),
 		"CONTEXT_DB="+h.DBPath,
 		"CONTEXT_PROPOSALS="+proposalsPath,
@@ -245,15 +252,12 @@ func (h *CurateHandler) runCurator(ctx context.Context, input CuratorInput) (str
 // version, so replaying a publish enqueues no second curation while the version
 // is unchanged and a new version always gets its own run.
 func enqueueCurate(ctx context.Context, db *sql.DB, conversationID, version string) error {
-	payload, err := json.Marshal(struct {
-		ConversationID    string `json:"conversation_id"`
-		AnnotationVersion string `json:"annotation_version"`
-	}{ConversationID: conversationID, AnnotationVersion: version})
+	payload, err := json.Marshal(jobproto.CuratePayload{ConversationID: conversationID, AnnotationVersion: version})
 	if err != nil {
 		return fmt.Errorf("pipeline: encode curate payload: %w", err)
 	}
 	spec := process.Spec{
-		Stage:           "curate",
+		Stage:           jobproto.StageCurate,
 		InputSnapshotID: conversationID,
 		IdempotencyKey:  "curate|" + conversationID + "|" + version,
 		PayloadJSON:     string(payload),

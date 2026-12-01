@@ -62,8 +62,7 @@ describe("POST /v1/recordings/{id}/finish", () => {
     const dev = await pairDevice();
     const recordingId = crypto.randomUUID();
     await createRecording(dev, recordingId);
-    // 3 块：seq1 为非末块且 offset 断链；seq2 为末块（offset 不参与链校验）。
-    await uploadSequence(dev, recordingId, [0, 1, 2], [0, 17000, 999999]);
+    await uploadSequence(dev, recordingId, [0, 1, 2], [0, 17000, 33000]);
 
     const res = await finishRecording(dev, recordingId, 3, 48000, 3000);
     expect(res.status).toBe(409);
@@ -72,14 +71,17 @@ describe("POST /v1/recordings/{id}/finish", () => {
     expect(err.details.bad_offset_sequences).toEqual([1]);
   });
 
-  it("excludes the last chunk from the offset-chain check (frozen semantics)", async () => {
+  it("rejects a discontinuous last chunk offset", async () => {
     const dev = await pairDevice();
     const recordingId = crypto.randomUUID();
     await createRecording(dev, recordingId);
-    await uploadSequence(dev, recordingId, [0, 1], [0, 999999]); // 末块 offset 不校验
+    await uploadSequence(dev, recordingId, [0, 1], [0, 999999]);
 
     const res = await finishRecording(dev, recordingId, 2, 32000, 2000);
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(409);
+    expect(await errorOf(res)).toMatchObject({ code: "conflict_payload", details: { bad_offset_sequences: [1] } });
+    expect(await jsonObjectOf(await getRecording(dev.token, recordingId))).toMatchObject({ state: "recording" });
+    expect(await eventCount(recordingId, "recording.finished")).toBe(0);
   });
 
   it("refuses with conflict_payload when the first offset is not zero", async () => {

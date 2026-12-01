@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"recordingmcp/internal/memorylink"
 	"recordingmcp/internal/worker"
 )
 
@@ -13,8 +14,8 @@ func TestCurateHandlerRejectsAmbientEvidenceForExternalCommand(t *testing.T) {
 	seedCuratorInput(t, db)
 	proposal := `{"proposals":[{"kind":"topic_link","from_topic_id":"topic:target","to_topic_id":"topic:other","relation":"same_topic","reason":"review","evidence_turn_ids":["ct","ca"],"confidence":0.7}]}`
 	// The public CLI validator continues to accept existing current ambient rows.
-	validated, err := ValidateTopicLinks(context.Background(), db, []LinkProposal{{Kind: "topic_link", FromTopicID: "topic:target", ToTopicID: "topic:other", Relation: "same_topic", Reason: "review", EvidenceTurnIDs: []string{"ct", "ca"}, Confidence: .7}})
-	if err != nil || validated[0].Status != linkStatusValidated {
+	validated, err := memorylink.ValidateTopicLinks(context.Background(), db, []memorylink.LinkProposal{{Kind: "topic_link", FromTopicID: "topic:target", ToTopicID: "topic:other", Relation: "same_topic", Reason: "review", EvidenceTurnIDs: []string{"ct", "ca"}, Confidence: .7}})
+	if err != nil || validated[0].Status != memorylink.LinkStatusValidated {
 		t.Fatalf("CLI changed: %+v %v", validated, err)
 	}
 	job := claimCurateJob(t, db, "curator:target", "v1", "ambient")

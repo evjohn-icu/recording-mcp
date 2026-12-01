@@ -45,6 +45,8 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         if (recording.state == RecordingState.DELETE_PENDING.name || recording.state == RecordingState.DELETED.name) {
             return Result.success()
         }
+        val target = graph.settings.pairingTarget() ?: return Result.retry()
+        val api = target.apiFor(recording.pairingTargetId) ?: return Result.success() // paused for a different pairing
 
         val state = ChunkState.valueOf(chunk.state)
         if (state == ChunkState.FAILED_PERMANENT) {
@@ -63,10 +65,6 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             return Result.failure()
         }
 
-        val token = graph.settings.deviceToken()
-        if (token.isNullOrBlank()) {
-            return Result.retry() // 未配对：等用户在设置页配对后再重试。
-        }
 
         // 文件哈希校验（与 Room 行一致才允许上传）。
         val sha256 = hashFile(file)
@@ -89,7 +87,6 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             chunk.attempts + 1, chunk.lastError, now(),
         )
 
-        val api = graph.api()
         return try {
             // createRecording 幂等（201 新建 / 200 duplicate），保证云端行存在。
             api.createRecording(

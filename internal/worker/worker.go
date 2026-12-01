@@ -9,6 +9,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -92,8 +94,7 @@ func RunOnce(ctx context.Context, cfg Config) (bool, error) {
 	if job == nil {
 		return false, nil
 	}
-	runJob(ctx, cfg, *job)
-	return true, nil
+	return true, runJob(ctx, cfg, *job)
 }
 
 // Run claims and processes jobs until ctx is cancelled, then returns nil.
@@ -125,7 +126,7 @@ func Run(ctx context.Context, cfg Config) error {
 // runJob executes one claimed job with a heartbeat that renews the lease every
 // lease/3. If the lease is lost the execution context is cancelled and the
 // result is never submitted; the preempting worker owns the job from then on.
-func runJob(parent context.Context, cfg Config, job process.Job) {
+func runJob(parent context.Context, cfg Config, job process.Job) error {
 	execCtx, cancelExec := context.WithCancel(parent)
 	defer cancelExec()
 
@@ -156,6 +157,7 @@ func runJob(parent context.Context, cfg Config, job process.Job) {
 						cancelExec()
 						return
 					}
+					log.Printf("event=lease_renewal_failed job=%s stage=%s attempt=%d worker=%s error_type=%T", job.ID, job.Stage, job.AttemptCount, job.WorkerID, err)
 					// Transient renew errors are retried on the next tick.
 				}
 			}
@@ -165,21 +167,26 @@ func runJob(parent context.Context, cfg Config, job process.Job) {
 	resultRef, execErr := cfg.Executor.Execute(execCtx, job)
 	close(done)
 	wg.Wait()
+	log.Printf("event=execution_finished job=%s stage=%s attempt=%d worker=%s failed=%t", job.ID, job.Stage, job.AttemptCount, job.WorkerID, execErr != nil && !errors.Is(execErr, ErrFinalized))
 
 	mu.Lock()
 	lost := leaseLost
 	mu.Unlock()
 	if lost {
-		return
+		log.Printf("event=lease_lost job=%s stage=%s attempt=%d worker=%s", job.ID, job.Stage, job.AttemptCount, job.WorkerID)
+		return nil
 	}
 	if errors.Is(execErr, ErrFinalized) {
-		return
+		log.Printf("event=job_committed job=%s stage=%s attempt=%d worker=%s", job.ID, job.Stage, job.AttemptCount, job.WorkerID)
+		return nil
 	}
 
 	// Finalize even when the parent context was cancelled by a shutdown so a
 	// completed or failed attempt is recorded instead of waiting for lease
 	// expiry.
-	finalCtx := context.WithoutCancel(parent)
+	finalCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
+	defer cancel()
+	var finalizeErr error
 	now := time.Now()
 	if execErr != nil {
 		details := map[string]string{"error": execErr.Error()}
@@ -193,10 +200,16 @@ func runJob(parent context.Context, cfg Config, job process.Job) {
 		if fatal, ok := execErr.(interface{ Fatal() bool }); ok && fatal.Fatal() {
 			retryable = false
 		}
-		_ = process.Fail(finalCtx, cfg.DB, job.ID, job.LeaseToken, string(errorJSON), retryable, now)
-		return
+		finalizeErr = process.Fail(finalCtx, cfg.DB, job.ID, job.LeaseToken, string(errorJSON), retryable, now)
+	} else {
+		finalizeErr = process.Complete(finalCtx, cfg.DB, job.ID, job.LeaseToken, resultRef, now)
 	}
-	_ = process.Complete(finalCtx, cfg.DB, job.ID, job.LeaseToken, resultRef, now)
+	if finalizeErr != nil {
+		log.Printf("event=finalization_failed job=%s stage=%s attempt=%d worker=%s error_type=%T", job.ID, job.Stage, job.AttemptCount, job.WorkerID, finalizeErr)
+		return fmt.Errorf("worker: finalize job %s: %w", job.ID, finalizeErr)
+	}
+	log.Printf("event=job_committed job=%s stage=%s attempt=%d worker=%s", job.ID, job.Stage, job.AttemptCount, job.WorkerID)
+	return nil
 }
 
 // heartbeatInterval renews often enough to keep the lease alive but with a

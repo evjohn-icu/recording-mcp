@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/asrinput"
+	"recordingmcp/internal/asrprovider"
 )
 
 func addTestFence(t *testing.T, e *Engine, providerID string) {
@@ -135,14 +136,14 @@ type delayedTranscriber struct {
 	release chan struct{}
 }
 
-func (d delayedTranscriber) Transcribe(ctx context.Context, path string, meta MetaBasis) ([]asrinput.Result, error) {
+func (d delayedTranscriber) Transcribe(ctx context.Context, path string, meta asrprovider.MetaBasis) ([]asrinput.Result, error) {
 	close(d.started)
 	select {
 	case <-d.release:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	return FixtureTranscriber{}.Transcribe(ctx, path, meta)
+	return asrprovider.FixtureTranscriber{}.Transcribe(ctx, path, meta)
 }
 
 func TestForgetFenceWhileTranscriberRunsCleansStitchedAudio(t *testing.T) {

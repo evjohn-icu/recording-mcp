@@ -62,8 +62,7 @@ func (s *Service) HighlightAudioClip(ctx context.Context, id string) (*AudioClip
 	if start < 0 || end <= start || end > src.size/pcmBytesPerMS {
 		return nil, audioError(CodeAudioOffsetOutOfRange, "highlight audio out of range", 409)
 	}
-	var forbidden int
-	err = s.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM forget_tombstones f WHERE (f.recording_id=? OR (f.scope='conversation' AND f.conversation_id=?)) AND (f.scope IN ('recording','conversation') OR f.start_ms IS NULL OR f.end_ms IS NULL OR (? < f.end_ms AND ? > f.start_ms))`, h.RecordingID, h.ConversationID, start, end).Scan(&forbidden)
+	forbidden, err := s.Store.ForgottenAudioOverlap(ctx, h.RecordingID, h.ConversationID, start, end)
 	if err != nil {
 		return nil, err
 	}

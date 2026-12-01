@@ -28,6 +28,9 @@ import json, os, signal, sys, time
 role = 'web'
 open(os.environ['ARGS_LOG'], 'a').write(role + ' ' + json.dumps(sys.argv[1:]) + '\\n')
 signal.signal(signal.SIGTERM, lambda *_: (open(os.environ['STOP_MARKER'], 'w').write('stopped'), sys.exit(0)))
+if os.environ.get('IGNORE_TERM') == '1':
+ signal.signal(signal.SIGTERM, lambda *_: open(os.environ['STOP_MARKER'], 'w').write('ignored'))
+ signal.alarm(15)
 open(os.environ['READY_MARKER'] + '.' + role, 'w').write('ready')
 if os.environ['FAIL_CHILD'] == role:
  deadline = time.time() + 5
@@ -150,6 +153,9 @@ class LocalStartTests(unittest.TestCase):
     def test_worker_exit_stops_web_and_propagates_status(self):
         self.run_fake_pair("worker")
 
+    def test_worker_failure_reaps_web_even_when_it_ignores_term(self):
+        self.run_fake_pair("worker", extra_env={"IGNORE_TERM": "1"})
+
     def test_web_exit_stops_worker_and_propagates_status(self):
         self.run_fake_pair("web")
 
@@ -158,6 +164,19 @@ class LocalStartTests(unittest.TestCase):
 
     def test_local_asr_configuration_reaches_both_services(self):
         self.run_fake_pair("worker", local_asr=True)
+
+    def test_whisper_precision_language_and_audio_config_reach_both_services(self):
+        argv = self.run_fake_pair("worker", extra_env={
+            "ASR_PROVIDER": "whisper", "ASR_MODEL": "turbo",
+            "ASR_DTYPE": "int8_float16", "ASR_LANGUAGE": "French",
+            "AUDIO_ANALYSIS_CONFIG": "/tmp/synthetic analysis.json",
+        })
+        for args in argv.values():
+            self.assertEqual(flag_value(args, "--asr-provider"), "whisper")
+            self.assertEqual(flag_value(args, "--asr-model"), "turbo")
+            self.assertEqual(flag_value(args, "--asr-dtype"), "int8_float16")
+            self.assertEqual(flag_value(args, "--asr-language"), "French")
+            self.assertEqual(flag_value(args, "--audio-analysis-config"), "/tmp/synthetic analysis.json")
 
     def test_embedding_configuration_reaches_both_services(self):
         self.run_fake_pair("worker", embedding=True)

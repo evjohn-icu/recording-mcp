@@ -51,6 +51,8 @@ make build
 
 `search_memory` / `query_context` 的关键词检索是字面匹配；`build_context` 可选语义召回，普通 MCP 默认 v1＋离线 hash/raw。worker 的 embed 阶段可增量建索引，`context-embed` 也可为已有库一次性建立索引；查询与索引必须使用相同 provider/model/dimensions。日常 Web 可显式启用 v2＋真实 embedding＋RRF，配置不会改变 MCP 默认。话题合并和自动人物身份确认尚未实现，身份只来自人工确认的 speaker binding。
 
+`query_context` 与条目展开会校验 stale、来源修订、话题和环境音等附加信息；元数据查询失败或已存话题 JSON 损坏时返回错误，不把“无法核实”解释为 current 或空来源。没有来源附件的旧导入记录仍可正常读取，合法的空元数据不属于故障。
+
 跨会话归纳通过 Web 显式注册与同意，再由独立配置的 consolidate worker 生成；结果始终为 `proposed`，MCP 仅提供只读入口，不自动参与检索或确认事实。配置与 HTTP 契约见 [记忆重点与上下文简报](memory-highlights-context-brief.md#跨会话归纳)。
 
 ## 与既有代码的关系

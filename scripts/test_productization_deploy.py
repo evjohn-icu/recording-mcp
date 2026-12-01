@@ -111,6 +111,35 @@ class DeploymentTest(unittest.TestCase):
         self.assertIn(f"published: {self.web_port}", compact)
         self.assertIn("target: 8788", compact)
         self.assertIn("no-new-privileges:true", result.stdout)
+        config = self.run_compose("config", "--format", "json")
+        self.assertEqual(config.returncode, 0, config.stderr)
+        services = json.loads(config.stdout)["services"]
+        self.assertEqual(services["init"].get("restart", "no"), "no")
+        for name in ("web", "worker"):
+            self.assertEqual(services[name]["restart"], "on-failure:5")
+            self.assertNotIn("--audio-analysis-config", services[name]["command"])
+
+    def test_worker_recovers_after_process_exit(self) -> None:
+        up = self.run_compose("up", "-d", "--wait", "--wait-timeout", "180")
+        self.assertEqual(up.returncode, 0, up.stderr)
+        container = self.run_compose("ps", "-q", "worker").stdout.strip()
+        def restart_count() -> int:
+            return int(subprocess.check_output(["docker", "inspect", "--format", "{{.RestartCount}}", container]))
+
+        before = restart_count()
+        # Kill the application under tini. A docker stop/kill is an operator
+        # action and can suppress Docker's restart policy.
+        crash = self.run_compose("exec", "-T", "worker", "sh", "-c",
+                                 'for p in /proc/[0-9]*; do read -r name < "$p/comm" || continue; '
+                                 '[ "$name" = context-worker ] && { kill -KILL "${p##*/}"; exit; }; done; exit 1')
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if restart_count() > before:
+                health = self.run_compose("exec", "-T", "worker", "curl", "-fsS", "http://127.0.0.1:8789/healthz")
+                if health.returncode == 0:
+                    return
+            time.sleep(1)
+        self.fail(f"worker did not restart and regain health after process exit: {crash.stderr}")
 
     def test_clean_start_and_independent_health(self) -> None:
         up = self.run_compose("up", "-d", "--build")
@@ -288,6 +317,32 @@ class DeploymentTest(unittest.TestCase):
             up = subprocess.run(compose + ["up", "-d"], cwd=ROOT, capture_output=True, text=True, timeout=900)
             self.assertEqual(up.returncode, 0, up.stderr)
             wait_http(f"http://127.0.0.1:{off_port}/healthz")
+            # Changing provider settings requires container recreation. This
+            # empty profile can start both clients without any external calls.
+            provider_env = dict(os.environ, GENERATOR_PROVIDER="openai", GENERATOR_MODEL="test-chat",
+                                GENERATOR_ENDPOINT="http://127.0.0.1:1/v1/chat/completions",
+                                GENERATOR_API_KEY="generator-test-value", EMBED_PROVIDER="openai",
+                                EMBED_MODEL="test-embed", EMBED_ENDPOINT="http://127.0.0.1:1/v1/embeddings",
+                                EMBED_DIMS="384", EMBED_API_KEY="embed-test-value",
+                                AUDIO_ANALYSIS_CONFIG="/unmounted/native-only.json")
+            recreate = subprocess.run(compose + ["up", "-d", "--wait", "--wait-timeout", "180"], cwd=ROOT,
+                                      env=provider_env, capture_output=True, text=True, timeout=240)
+            self.assertEqual(recreate.returncode, 0, recreate.stderr)
+            for service, prefix in (("web", "semantic"), ("worker", "embed")):
+                container = subprocess.check_output(compose + ["ps", "-q", service], cwd=ROOT, text=True).strip()
+                config = json.loads(subprocess.check_output(["docker", "inspect", container]))[0]["Config"]
+                args = config["Cmd"]
+                settings = {f"--{prefix}-{key}": value for key, value in {
+                    "provider": "openai", "endpoint": provider_env["EMBED_ENDPOINT"], "model": "test-embed",
+                    "dims": "384", "key-env": "EMBED_API_KEY"}.items()}
+                if service == "worker":
+                    settings.update({"--generator": "openai", "--generator-url": provider_env["GENERATOR_ENDPOINT"],
+                                     "--generator-model": "test-chat", "--generator-key-env": "GENERATOR_API_KEY"})
+                    self.assertIn("GENERATOR_API_KEY=generator-test-value", config["Env"])
+                self.assertIn("EMBED_API_KEY=embed-test-value", config["Env"])
+                self.assertNotIn("--audio-analysis-config", args)
+                for flag, expected in settings.items():
+                    self.assertEqual(args[args.index(flag) + 1], expected, f"{service} {flag}")
         finally:
             subprocess.run(compose + ["down", "-v"], capture_output=True)
 

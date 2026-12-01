@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/process"
 	"recordingmcp/internal/semantic"
 )
@@ -29,9 +30,7 @@ func (h *EmbedHandler) Execute(ctx context.Context, job process.Job) (string, er
 	if h.DB == nil {
 		return "", errors.New("pipeline: EmbedHandler.DB is required")
 	}
-	var payload struct {
-		ConversationID string `json:"conversation_id"`
-	}
+	var payload jobproto.EmbedPayload
 	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
 		return "", fmt.Errorf("pipeline: decode payload: %w", err)
 	}
@@ -57,14 +56,12 @@ func (h *EmbedHandler) Execute(ctx context.Context, job process.Job) (string, er
 // derives the idempotency key from what triggered the refresh (ingested
 // attachment or published annotation version), so replays enqueue no new job.
 func EnqueueEmbed(ctx context.Context, db *sql.DB, conversationID, idempotencyKey string) error {
-	payload, err := json.Marshal(struct {
-		ConversationID string `json:"conversation_id"`
-	}{ConversationID: conversationID})
+	payload, err := json.Marshal(jobproto.EmbedPayload{ConversationID: conversationID})
 	if err != nil {
 		return fmt.Errorf("pipeline: encode embed payload: %w", err)
 	}
 	spec := process.Spec{
-		Stage:           "embed",
+		Stage:           jobproto.StageEmbed,
 		InputSnapshotID: conversationID,
 		IdempotencyKey:  idempotencyKey,
 		PayloadJSON:     string(payload),

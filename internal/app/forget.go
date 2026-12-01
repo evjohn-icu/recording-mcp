@@ -89,24 +89,8 @@ type PendingForgetOperation struct {
 }
 
 func (s *Service) PendingForgets(ctx context.Context) ([]PendingForgetOperation, error) {
-	rows, err := s.Store.DB().QueryContext(ctx, `SELECT id FROM forget_tombstones WHERE status='pending_external_cleanup' ORDER BY created_at,id`)
+	ids, err := s.Store.PendingForgetIDs(ctx)
 	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	out := make([]PendingForgetOperation, 0, len(ids))

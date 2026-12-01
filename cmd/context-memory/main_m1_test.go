@@ -103,8 +103,8 @@ func TestM1IngestPublishAutoIndexServesEvidence(t *testing.T) {
 	// The real worker loop, wired exactly like cmd/context-worker but without
 	// a Decision engine and with a stub generator.
 	extract := &pipeline.ExtractHandler{DB: db, ProcessorVersion: "extract-v1", Generator: stub}
-	publish := &pipeline.PublishHandler{DB: db, Store: store, ProcessorVersion: "publish-v1"}
-	curate := &pipeline.CurateHandler{DB: db, DBPath: dbPath, Timeout: time.Second, Model: "curator", ProcessorVersion: "curate-v1"}
+	publish := &pipeline.PublishHandler{DB: db, Store: store}
+	curate := &pipeline.CurateHandler{DB: db, DBPath: dbPath, Timeout: time.Second, Model: "curator"}
 	embed := &pipeline.EmbedHandler{DB: db, Provider: semantic.NewHashProvider(semantic.DefaultHashDims)}
 	dispatch := &stageDispatch{stages: map[string]worker.Executor{
 		"extract": extract, "publish": publish, "curate": curate, "embed": embed,

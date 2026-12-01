@@ -39,11 +39,8 @@ class FinishWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             return Result.success()
         }
 
-        val token = graph.settings.deviceToken()
-        if (token.isNullOrBlank()) return Result.retry()
-
-        // IngestApi 适配为可注入远端（wire 契约不变；阻塞调用由 CoroutineWorker 的 IO 调度承担）。
-        val api = graph.api()
+        val target = graph.settings.pairingTarget() ?: return Result.retry()
+        val api = target.apiFor(recording.pairingTargetId) ?: return Result.success() // paused; no new-target traffic
         val remote = object : FinishRemote {
             override suspend fun getRecording(recordingId: String): RecordingDetail =
                 api.getRecording(recordingId)

@@ -50,8 +50,8 @@ make build
 | `get_current_context` | 实验性当前上下文投影，返回带 `evidence_turn_ids`、`derived_from`、`status`（`current` / `proposed` / `superseded` / `unresolved`）与 `conflicts` 的 person / topic / commitment / preference / event 对象。笔记派生的承诺和偏好保持 `proposed`，`status_reason=unconfirmed`。可选 `query` 先做小规模检索，命中的会话和话题只会收窄显式范围。字面和语义均零召回时，`unresolved` 增加 `reason=no_retrieval_hits`，原有过滤仍生效。`person_id`、`topic_id`、`conversation_id`、`kinds`、`started_after`、`started_before` 提供过滤条件。`audit=true` 额外输出 stale 笔记的 superseded 对象。`limit` 默认 20、上限 200，只截断对象，完整返回冲突和未解决项。 [投影规则与状态模型](context-projection.md) |
 | `list_memory_links` | 列出话题之间的记忆关联（`proposed` / `confirmed` / `rejected`）。`status` 与 `topic_id` 可选；`limit` 缺省 50、上限 200，按 `created_at, id` 返回端点标题、理由、证据轮次与置信度 |
 | `review_memory_link` | 复核一条关联建议。`link_id` 与 `action` 必填：`confirm` 把 `proposed` 变为 `confirmed`；`reject` 把 `proposed` 或 `confirmed` 变为 `rejected`；`reopen` 把 `confirmed` 或 `rejected` 退回 `proposed`。重复同一动作幂等，记录不删除 |
-| `propose_speaker_binding` | 提议某个录音内某说话人标签在指定 transcript 修订下代表某个人物（写入）。`recording_id`、`speaker_scoped_id`、`transcript_revision` 必填；`evidence_turn_ids` 与 `model` 记录提议依据。绑定按修订作用域，标签跨修订不继承身份 |
-| `review_speaker_binding` | 复核一条说话人绑定（写入）。`binding_id` 与 `action` 必填：`confirm`（需 `person_id`）/ `reject` / `revoke`；终态行是不可变历史，撤销后可基于新证据重新提议 |
+| `propose_speaker_binding` | 提议某个录音内某说话人标签在指定 transcript 修订下代表某个人物（写入）。`recording_id`、`speaker_scoped_id`、`transcript_revision` 与非空 `evidence_turn_ids` 必填；每条证据必须属于该录音、标签及当前有效修订，`model` 记录提议来源。MCP 与 Web 共享同一应用入口，证据校验和写入位于同一数据库事务；标签跨修订不继承身份 |
+| `review_speaker_binding` | 复核一条说话人绑定（写入）。`binding_id` 与 `action` 必填：`confirm`（需 `person_id`）/ `reject` / `revoke`；事务内重新核对绑定证据仍属于当前修订，失效证据拒绝写入。终态行是不可变历史，撤销后可基于新证据重新提议 |
 | `get_speaker_projection` | 返回某个录音在指定 transcript 修订下、经人工确认的 `speaker_scoped_id → person_id` 投影；未确认身份不返回 |
 | `list_speaker_bindings` | 列出一个录音（可限定某个标签）的全部说话人绑定行，含状态、版本与修订，供审计 |
 | `list_highlights` | 读取指定录音的用户重点、来源修订和 `needs_relink` 状态。 [记忆重点与上下文简报](memory-highlights-context-brief.md) |
@@ -64,6 +64,8 @@ make build
 记忆家族的写工具只在可写模式注册，`--read-only` 只提供只读工具（18 个记忆只读工具加 6 个事件只读工具）。可写模式的同一二进制共注册 31 个工具：23 个记忆家族工具加 8 个事件原型工具。 [事件工具契约](contract.md)
 
 `build_context` 与 `get_current_context` 的语义召回由 `--semantic-provider` 控制（`off|hash|openai`，默认使用确定性的离线 `hash`）。`--semantic-dims` 默认 256，OpenAI 兼容端点使用 `--semantic-endpoint` / `--semantic-model` / `--semantic-key-env` 配置。本地 Qwen3-Embedding 服务需要显式开启 `--semantic-input-type`。`bin/context-embed` 可离线构建语义索引，worker 在摄入和 publish 后增量索引，状态可查 `get_processing_status.indexing_status`（`pending|ready|failed|disabled`）。
+
+语义就绪要求至少一个当前、非环境音且内容哈希匹配的向量；只有旧修订向量的库按空索引降级，加载 HNSW 图不能覆盖该判断。索引清理会移除来源已删除或已被替换的向量。
 
 `build_context` 在语义后端未配置、就绪检查失败或发生可降级的 provider 故障时保留其他召回分支，返回 `degraded=true`、`degrade_reason` 和 `semantic_unavailable` 缺口。已配置 provider 的索引为空时使用 `semantic_index_empty`。配置 `--decision-url` 可启用重排，重排不可用时保留确定性排序。
 
@@ -82,6 +84,8 @@ Web 入口是 `bin/context-web`（profile 登录，`/api/search/hybrid` 接受 `
 `analysis_status` 为 `pending` 或 `partial`，不会自动宣称整场沟通已分析完成。空白分句留在原始附件，不计为可检索原话；不自动删除跨分片的重复文字。
 
 `include_turns=true` 才将原话纳入 `query_context` / `get_conversation_context` 的结果。`search_memory` 不受该开关约束：命中直接区分 kind（派生笔记在前、原话在后，组内按 ID 升序），每条命中附带 `why` 说明命中原因；在没有提炼记录时检索仍可能只有原话命中，这表示尚未形成可检索的派生记忆，不能解释为没有发生沟通。使用处理状态了解覆盖情况，或显式检索原话。
+
+`query_context` 的说话人筛选同时应用于原话及笔记证据：原始 ASR 标签或当前 diarization 映射均可匹配，旧 run 的映射不参与。`get_current_context` 的多会话范围逐个限定召回，再在这些范围内构建投影。
 
 ## 记忆注释的修订
 

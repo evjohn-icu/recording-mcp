@@ -38,8 +38,12 @@ Web 录音页用 `GET /api/capabilities` 的 `import` 字段判断能否接收�
 
 - **接收与入队原子**：`IngestTranscript` 在同一数据库事务内写入原话、来源附件并调用 `process.EnqueueTx`，来源保存和任务创建不会半途分离。重复导入相同分片时，附件和任务都幂等（`INSERT OR IGNORE`），返回已存在的任务 ID，不会产生重复业务任务。
 - **任务标识**：任务 ID 为 `"job:" + sha256(幂等键)`；extract 幂等键由附件 ID 与处理器版本派生；附件 ID 作为任务的 `input_snapshot_id` 单独保存，payload 携带 `conversation_id`、`recording_id`、`segment_id` 与 `turn_ids`。
+- **任务协议所有权**：`internal/jobproto` 集中阶段常量、extract / publish / curate / embed payload 与 `ExtractProcessorVersion`，生产者和执行器引用同一份定义，既有 JSON、幂等键和 `extract-v1` 值保持。`internal/process` 只处理队列状态；会话归属和当前来源重试检查由 `memory.Store.RetryFailedForConversation` 提供，并通过通用 guard 在重新排队的同一事务内执行。
 - **分析范围与覆盖记录**：payload 的 `turn_ids` 是本次分片实际入库的原话 ID（空白文本轮次不入库也不入列表）。`pipeline.ExtractHandler` 优先按 `turn_ids` 加载轮次并按确定性顺序切块，形成 per-segment 分析窗口；payload 未携带 `turn_ids` 的旧任务则回退为整会话分析。每个窗口在**成功完成**决策记录、候选生成校验入库与发布入队之后（未配置生成器时则在决策记录之后）调用 `pipeline.RecordCoverage` 把窗口内每个轮次写入 `analysis_coverage`：一行记录 (会话, 轮次, 处理器版本) 已被分析，`run_id` 记录对应的决策 run；`INSERT OR IGNORE` 使重复记录幂等，空列表为 no-op。生成或入库失败时不记录覆盖，任务按可重试错误交回队列，重试时这些轮次仍是未覆盖状态。`pipeline.UncoveredTurnIDs` 可按处理器版本列出尚未覆盖的轮次（顺序与 `LoadConversationTurns` 一致），`pipeline.ListCoverage` 按会话读取覆盖记录。
 - **执行器**：`internal/worker` 不含业务逻辑，只负责领取、续租和收尾；`worker.Executor` 接口返回结果引用。执行器失败会作为可重试错误交回队列，直到尝试次数耗尽。
+- **能力上报**：`internal/workerstatus` 拥有心跳字段、读写和在线阶段查询；`internal/process` 不再包含 ASR、GPU、embedding 或归纳能力类型。音频恢复和事务内 live claimer 检查仍使用 30 秒窗口，健康检查保留 90 秒阈值。
+- **终态信号**：`execution_finished` 仅表示执行器返回，`job_committed` 表示队列终态事务已提交；提交失败记录 `finalization_failed` 并向启动器返回错误。续租异常记录 `lease_renewal_failed`，租约丢失记录 `lease_lost`。这些日志只含任务、阶段、attempt、worker 和错误类型，不包含执行结果正文。关停后的收尾使用独立的 10 秒期限。
+- **解码期限**：后台导入的 ffprobe 最长 2 分钟，ffmpeg 转 PCM 最长 2 小时；更短的父 context 优先。取消或超时后最多等待管道收尾 2 秒，未完成的临时 PCM 不会发布。健康检查表示进程/数据库活性，不表示业务进展。
 - **候选生成**：每个窗口在决策记录后调用 `generate.Generator.Generate(ctx, state, windowTurnIDs)`，返回候选草稿与模型名。候选与证据校验结果在同一窗口内入库，extract 任务的 resultRef 形如 `decision-run:<runID>+candidates:<validatedCount>`；未配置生成器时跳过生成，resultRef 保持 `decision-run:<runID>`。
 
 ## 候选记忆与会话级发布（C 切片）
@@ -52,6 +56,8 @@ Web 录音页用 `GET /api/capabilities` 的 `import` 字段判断能否接收�
 - **OpenAICompat**：调用 OpenAI 兼容的 chat 端点，`POST {model, messages:[system,user], temperature?}`（`temperature` 为指针：未配置时整个键从请求体省略，兼容不支持该参数的端点；`--generator-temperature` ≥0 时下发）；提示词要求返回严格 JSON `{"candidates":[{"kind","summary","topic","evidence_turn_ids","interpretation_note"}]}`，解析容忍 ```json 代码围栏；非 2xx 响应或坏 JSON 都返回错误。
 
 `context-worker` 通过 `--generator off|synthetic|openai`（默认 `off`）选择；`openai` 模式需配合 `--generator-url`（端点地址），API key 从 `--generator-key-env` 指定的环境变量读取（默认 `GENERATOR_API_KEY`），`--generator-model` 指定模型名（默认 `glm-5.3-flash`），`--generator-temperature` 配置采样温度（负数 = 请求体省略该字段，兼容不支持该参数的端点）。`off`（默认）= 诚实降级：extract 只记录覆盖、不产候选、不入队 publish，进入"仅原话可检索"模式（原话由摄入时的 embed 任务 + 字面检索保证可查）。`synthetic` 生成占位候选，仅限演示/测试：必须显式传 `--allow-synthetic`，否则 worker 启动即报错。
+
+生成器及 Decision adapter 的运行错误保留本地错误分类、HTTP 状态和读取字节数，生成器可附带格式受限的 request ID；不回显服务端错误正文或非法候选内容。Decision 调用在未指定有限客户端总超时时使用 45 秒总期限，并保留更短的父 deadline。原话与模型审计表的既有存储边界不因错误脱敏而改变。
 
 本机统一走 **Agent Plan** 地址 `https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions`（key 放 `VOLC_API_KEY`；`glm-5.3-flash`、`deepseek-v4.1-flash` 实测可用，`doubao-seed-2.0-mini` 亦可用但偶发超时）。不要用 `https://ark.cn-beijing.volces.com/api/v3`——那是按量计费入口；plan/coding 是订阅制路由。
 
@@ -67,13 +73,13 @@ Web 录音页用 `GET /api/capabilities` 的 `import` 字段判断能否接收�
 
 ### 发布器（pipeline.PublishHandler）
 
-`PublishHandler{DB, Store, ProcessorVersion}` 实现 `worker.Executor`，`context-worker` 的 pipeline 执行器按任务 stage 分发：extract → `ExtractHandler`，publish → `PublishHandler`，curate → `CurateHandler`。发布任务从 payload 读取 `conversation_id` 后执行：
+`PublishHandler{DB, Store}` 实现 `worker.Executor`，`context-worker` 的 pipeline 执行器按任务 stage 分发：extract → `ExtractHandler`，publish → `PublishHandler`，curate → `CurateHandler`。发布任务从共享 payload 读取 `conversation_id` 后执行：
 
 1. `ListCandidates` 读取该会话全部 `validated` 候选；没有候选时直接返回 `"publish:noop"`。
 2. 通过 `memory.Store.CurrentAnnotations` 读取当前注释（`conversations.annotations_json` + `annotation_version`；为空时得到零值注释和空版本）。
 3. 合并候选：保留已有 Topics、Notes、TurnTopics；新 topic ID 为 `"topic:auto:" + hex(sha256(title))[:16]`，新 note ID 为 `"note:auto:" + hex(sha256(candidateID))[:16]`，note 的 kind、topic、summary、证据轮次来自候选；已存在的 ID 跳过——因此重复合并是幂等的。
 4. 合并结果的 `AnnotationVersion` 设为 `"auto-" + hex(sha256(candidateIDs 以 | 连接))[:12]`，`AnnotationBasis` 设为 `自动分析；未经人工复核`；合并结果没有标题时取 `conversations.title`。
-5. 以当前版本为期望版本调用 `ApplyAnnotations`：成功则写一条 `publication_runs`（`committed`）并返回 `"publish:<version>"`；版本冲突（期间注释被显式提交路径修改，错误含 `annotation version conflict`）则先写一条 `conflict` 记录，再把错误交回队列按可重试处理；其他应用失败同样先写一条 `failed` 记录再返回错误。
+5. 以当前版本为期望版本调用 `ApplyAnnotations`：成功则写一条 `publication_runs`（`committed`）并返回 `publish:<version>`；版本冲突通过 `errors.As` 识别 `*memory.AnnotationConflictError`，先写 `conflict` 记录，再交回队列按可重试处理；其他应用失败先写 `failed` 记录再返回错误，不依赖错误文案分类。
 
 失败与冲突都会记入 `publication_runs`：冲突行保留当时读取的期望版本，下次尝试会重新读取最新注释再合并；由于候选 ID 与 note ID 都确定性派生，重试不会注入重复内容。发布任务的默认 `max_attempts=5`，退避语义与 extract 任务一致。提交成功后还会入队 curate 任务（见下节）；重放同一次发布不会重复入队。
 
@@ -81,7 +87,7 @@ Web 录音页用 `GET /api/capabilities` 的 `import` 字段判断能否接收�
 
 每次 publish 提交后自动入队一个 curate 任务，幂等键为 `curate|<conversation_id>|<annotation_version>`，payload 携带 `conversation_id` 与 `annotation_version`，`max_attempts=3`。`publish:noop`（没有 validated 候选）与冲突/失败路径不入队，因此 curator 只在会话注释真正变化后运行。
 
-`CurateHandler{DB, DBPath, Command, Timeout, Model, ProcessorVersion}` 执行一次策展：
+`CurateHandler{DB, DBPath, Command, Timeout, Model}` 执行一次策展；关联解码、校验、事务内写入和人工复核由 `internal/memorylink` 拥有，pipeline 仅协调处理阶段：
 
 1. payload 缺少 `conversation_id` 或 `annotation_version`、或版本带前后空白时任务直接报错——publish 入队的 payload 总是携带 `auto-<hash>` 版本，这类值只能来自手工构造的坏任务。
 2. `Command` 为空时任务以 `curate:<version>+skipped:no-command` 成功结束，不写任何记录、不读数据库——未配置策展的部署不会陷入重试风暴，任务记录本身说明原因。
@@ -93,14 +99,14 @@ Web 录音页用 `GET /api/capabilities` 的 `import` 字段判断能否接收�
    - **内置 `scripts/curator.py`**：不读数据库、不做 MCP 调查。它必须读取并校验 `CONTEXT_CURATE_INPUT`（版本、目标会话与注释版本），只对输入 shortlist 提议：两端必须来自输入、至少一端属于目标、每条提议的证据必须是实际发送证据的子集且两端各有引用；有向关系（`follow_up`/`update`）要求两端话题的提及时间已知且可比较。非法引用、NaN confidence 等使命令非零退出，不剪引用或钳制数字后保存；合法空输入写空 proposals 且零模型调用。管理员经环境变量配置模型端点（不读取 payload URL）。
    - **外部 MCP 命令**（如 `scripts/run-curator.sh`）：沿用原有 agent 会话式调查，读 `CONTEXT_DB` 把 MCP 客户端指向同一个库，只读调查后把提议写入 `CONTEXT_PROPOSALS`。handler 不要求外部命令遵守本次 shortlist，但提交时的复核规则相同。
 
-5. 命令失败、超时（`--curator-timeout`，默认 15 分钟）、没有写出提议文件或 JSON 非法，都作为可重试错误交回队列；输入文件缺失、无效 UTF-8/JSON 或超限同样非零退出。
+5. 命令失败、超时（`--curator-timeout`，默认 15 分钟）、没有写出提议文件或 JSON 非法，都作为可重试错误交回队列；输入文件缺失、无效 UTF-8/JSON 或超限同样非零退出。Unix 上命令在独立进程组运行，超时或父上下文取消时终止整组；输出管道等待也有上限，避免后代进程持有管道使 handler 挂起。
 6. 读到提议后在一个提交事务内完成：复核 manifest 未变、两端 topic 仍存在、每条证据 turn 满足 `memory.CurrentSpeechTurnPredicate` **且非 ambient**，然后在同一事务内写 proposed links 并 `process.CompleteTx`。任一复核失败以 `curate:<version>+skipped:source-changed` 成功结束，不写任何链接。结果引用形如 `curate:<version>+proposals:<通过数>+rejected:<被拒数>+written:<实际写入行数>`；`written` 只统计新建或刷新的行，重放同一提议为 0，被拒绝过的行保持原判不动。公共 `context-associate` 的 `ValidateTopicLinks` CLI 契约保持原样（见 [associations.md](associations.md)），handler 内新增的 ambient 检查不影响它。
 
 人工复核仍由 MCP 工具 `list_memory_links` / `review_memory_link` 执行（见 [associations.md](associations.md)），自动触发只负责产出 `status=proposed` 的建议。
 
 ## 表结构摘要
 
-迁移集中在 `internal/migrations`（当前版本 26：v1–v5 为处理链路，v6 `memory_links`，v7 `annotation_history`，v8 `derived_artifacts` / `derived_artifact_sources`，v9 `speaker_bindings` / `speaker_binding_events`，v10–v22 依次覆盖活动头不变式、环境音分类 `turn_classes`、语义索引 `memory_embeddings`、云同步状态、遗忘与 profile 退休、抑制清理、轮次反查索引、处理运行时、记忆高亮、worker 心跳、录音源字节与 ASR 进度，v23 为音频分析新表，v24 profile 退休清理、v25 遗忘音频暂存、v26 跨会话归纳 `consolidations` / `consolidation_sources` / `consolidation_requests` 与 `worker_heartbeats` 的 `consolidate_enabled` / `consolidate_available` 列），时间列为 unix 毫秒 INTEGER。
+迁移集中在 `internal/migrations`（当前版本 28）。v1–v27 覆盖原话、队列、决策、候选、语义索引、云同步、遗忘、退休、心跳、音频分析、归纳与说话人映射；v28 为 `worker_heartbeats` / `processing_retry_requests` 增加退休写入围栏，清理已退役库的运行时残留并增加 embedding provider/model/dims 索引。时间列为 unix 毫秒 INTEGER。
 
 ### processing_jobs（迁移 v2 processing-queue）
 
@@ -207,6 +213,12 @@ transcript 被 supersede 后,系统对“历史”与“当前”做如下划分
 
 MCP 面已暴露（`context-memory`）：写入 `propose_speaker_binding` / `review_speaker_binding`，只读 `get_speaker_projection` / `list_speaker_bindings`；current 检索返回的原话条目带 `speaker_person_id`（confirmed 投影解析结果，`turns.speaker_entity_id` 始终保持 NULL——身份永远是投影，不是行内实名）。
 
+#### diarization 说话人投影（migration v27：`speaker_turn_map`）
+
+Community-1 diarization 产出 run-local 匿名标签（`SPEAKER_00` 等），转写里并不存在。`speaker_turn_map` 把它们接进 turn 读取：每个可保守归属的 `(run, turn)` 一行，标签格式 `diar:<run_id>:<SPEAKER_xx>`——run id 在标签内，因此重跑（新 generation → 新 run id）永不继承已确认身份。写入只有两个事务入口：diarization run 提交成功时（audioanalysis `Commit`，与 events/head 原子）与 `IngestTranscript`（修订替换/纠错后按当前 revision 的 turns 重放；immutable asrinput 快照不动）。映射规则保守（`memory.AssignDiarizationSpeakers`）：turn 无可用时间、已带 ASR speaker 标签（转写自身声明优先，绝不生成 map 行）、相交 diarization 段含 `source_kind=ambiguous`、相交 label 不止一个、或唯一 label 的并集覆盖不足 turn 时长 50%——一律不写行（unknown），绝不拆分 turn。
+
+读侧统一走共享 guard（`speaker_turn_map` 行所属 run 必须仍是该 recording 的 current/active/succeeded diarization run）：`Query`（含 speaker 过滤 `OR stm.speaker_scoped_id=?`）、`GetItem`、`GetCurrentTurns`、evidence 窗口、`searchTurns` 命中与 identity 解析（`speaker_person_id`）取 `COALESCE(turn 标签, map 标签)`；propose/confirm 的证据与 binding 校验（app `requireActiveSpeakerEvidence`/`requireActiveBinding`）与 brief person 选择同样接受 map 标签。新 generation 入队即清空该 recording 的投影并失效旧 run——旧标签与身份在排队/运行/失败期间立即消失；propose/confirm 对已失效 diar 标签直接拒绝（`diarLabelCurrent`）。遗忘（recording/conversation/turn/purge）随音频分析一并删除投影行。升级回填在 v27 迁移事务内一次性完整执行（无 cap，与运行时共享 `internal/diarization` 的同一保守算法；仅针对有 current diarization run 的 recording，合法空映射不重算）；之后行缺失只能通过新 diarization run 或重新 ingest 重建。Web/MCP 无需新组件：DetailPage 的 `turn.speaker_scoped_id` 直接是 run-scoped 标签，SpeakerReviewPanel 沿用 propose/review API。
+
 ### 语义索引（migration v12：`memory_embeddings`）
 
 混合检索的语义分支由离线索引支撑：`bin/context-embed --db ... --provider hash`（默认）或 `--provider openai` 接入 OpenAI 兼容嵌入端点，把当前非 stale 的笔记与轮次嵌入到 `memory_embeddings`（主键 `(kind, artifact_id, provider_id, model_id)`，`content_sha256` 使重复索引幂等）。当前环境音工件也会被索引——隔离不变量由查询路径执行（见 `internal/semantic` 的候选 SQL：轮次过 `CurrentTurnPredicate` + ambient 排除，笔记过 `NoteStalePredicate` + 主证据 ambient 排除），这样"语义检索绝不复活 stale/ambient"是可测试的性质。工件被删除后用 `--prune` 清理孤儿行。提供方边界在 `internal/semantic.Provider`，检索边界在 `SemanticRetriever`（空索引或未配置时优雅降级，绝不让检索失败）。
@@ -223,7 +235,7 @@ MCP 面已暴露（`context-memory`）：写入 `propose_speaker_binding` / `rev
 
 **读投影**：`AudioAnalysisView` 挂在 `get_context_item` 的可选 `audio_analysis` 字段与 Web 会话详情 `recordings[].audio_analysis`：每能力状态 `disabled|unavailable|not_requested|queued|running|succeeded|failed|invalidated` 加原因/动作（如 disabled 提示"configure --audio-analysis-config"），另附 current run 与事件元数据（不含向量）；`succeeded` 且 events 为空是合法结果（真实无检出），与 unavailable 可区分。`GET /api/audio-analysis/events/{id}/audio` 按服务端起止输出有界 WAV，仅 current / active / 未遗忘的 run 可读；事件时间是窗口内时钟，读侧加 `run_start_ms` 换算回录音时钟。状态语义见 [音频分析内部契约](engineering/audio-analysis-v1.md#7-状态投影)。
 
-**失效与遗忘**：新 generation 入队即把旧 run 置 invalidated；转写修订替换把 pin 到被替换附件的 speaker 映射 run 置 invalidated 并清 head（纯声学 run——`source_attachment_ids` 为空——保持有效），重跑需显式新 generation，不复制旧确认；turn 级遗忘保守地使该 recording 的全部声学分析失效并清向量；profile 退休 / purge 先删依赖再删行。
+**失效与遗忘**：新 generation 入队即把旧 run 置 invalidated，diarization 同时清空该 recording 的 `speaker_turn_map` 投影（旧标签与身份立即不可见）；成功提交在同一事务重投影。转写修订替换把 pin 到被替换附件的 speaker 映射 run 置 invalidated 并清 head（纯声学 run——`source_attachment_ids` 为空——保持有效），并在 ingest 事务内按新 revision 的 turns 重放 diarization 投影；重跑需显式新 generation，不复制旧确认；turn 级遗忘保守地使该 recording 的全部声学分析失效并清向量（投影行一并删除）；profile 退休 / purge 先删依赖再删行（含 `speaker_turn_map`）。
 
 **证据边界**：v0.4 轮内真实模型推理（Silero / Zipformer / Community-1 / CAM++）为 NOT_RUN/BLOCKED（见 [v0.4 发布报告](engineering/context-engine-v04-release-report.md) Sprint C）；已验证的是契约、存储迁移、生命周期/遗忘/revision 失效、队列依赖与 Python 适配器协议（`go test ./internal/audioanalysis`、`scripts/test_audio_analysis.py` 68 项、`go test ./internal/gpulock`）。speaker 身份质量保持 EXPERIMENTAL，本实现只产生 `speaker_identity_proposal` 提案，不自动写确认。
 

@@ -15,6 +15,9 @@ import (
 	"recordingmcp/internal/decision"
 )
 
+// Bound SQLite variable lists when loading one processing window.
+const idQueryChunk = 500
+
 // Turn is one persisted conversation turn in deterministic display order.
 type Turn struct {
 	ID              string

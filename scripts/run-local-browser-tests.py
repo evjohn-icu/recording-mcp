@@ -214,6 +214,7 @@ def run() -> int:
             env['BASE_URL'] = vite_base
             subprocess.run([python, str(ROOT/'scripts/worldline-synthetic-browser.py')], cwd=ROOT, env=env, check=True)
             subprocess.run([python, str(ROOT/'scripts/processing-poll-browser.py')], cwd=ROOT, env=env, check=True)
+            subprocess.run([python, str(ROOT/'scripts/review-state-browser.py')], cwd=ROOT, env=env, check=True)
             subprocess.run([python, str(ROOT/'scripts/decision-trail-browser.py')], cwd=ROOT, env=env, check=True)
             subprocess.run([python, str(ROOT/'scripts/sufficiency-browser.py')], cwd=ROOT, env=env, check=True)
             subprocess.run([python, str(ROOT/'scripts/usability-browser.py')], cwd=ROOT, env=env, check=True)

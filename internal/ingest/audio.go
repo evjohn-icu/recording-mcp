@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 
 	"recordingmcp/internal/audioanalysis"
-	"recordingmcp/internal/process"
+	"recordingmcp/internal/jobproto"
 )
 
 // audioCapabilities are enqueued automatically by the ingest stage, in order.
@@ -47,7 +47,7 @@ func (s *Service) audioPlans(ctx context.Context, recordingID, sourceSHA, pcmRel
 	}
 	plans := make([]audioPlan, 0, len(audioCapabilities))
 	for _, capability := range audioCapabilities {
-		if claimable != nil && !claimable["audio_"+capability] {
+		if claimable != nil && !claimable[jobproto.StageAudioPrefix+capability] {
 			continue
 		}
 		resolved, err := s.audioCfg.Resolve(capability)
@@ -112,5 +112,3 @@ func nonEmptyDependencies(ids ...string) []string {
 	}
 	return out
 }
-
-var _ = process.Spec{}

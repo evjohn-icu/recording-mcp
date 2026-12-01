@@ -84,7 +84,8 @@ export function eventStatement(
   createdAt: string,
 ): D1PreparedStatement {
   return env.DB
-    .prepare("INSERT INTO events(owner, type, recording_id, seq, payload_json, created_at) VALUES(?,?,?,?,?,?)")
+    // All callers place this immediately after the corresponding INSERT or UPDATE in one batch.
+    .prepare("INSERT INTO events(owner, type, recording_id, seq, payload_json, created_at) SELECT ?,?,?,?,?,? WHERE changes() = 1")
     .bind(owner, type, recordingId, seq, JSON.stringify(payload), createdAt);
 }
 
@@ -171,16 +172,11 @@ export async function handleDeleteRecording(request: Request, env: Env, recordin
 
   if (rec.state !== "deleted") {
     const now = new Date().toISOString();
-    try {
-      await env.DB.batch([
-        env.DB.prepare("UPDATE recordings SET state = 'deleted', deleted_at = ? WHERE owner = ? AND recording_id = ? AND state != 'deleted'")
-          .bind(now, principal.owner, recordingId),
-        // 幂等：并发重复删除由 events_identity 唯一索引兜底（整批回滚后按已删除状态返回）。
-        eventStatement(env, principal.owner, "recording.deleted", recordingId, -1, { reason: "client_delete" }, now),
-      ]);
-    } catch {
-      // 已被并发删除：视为幂等成功。
-    }
+    await env.DB.batch([
+      env.DB.prepare("UPDATE recordings SET state = 'deleted', deleted_at = ? WHERE owner = ? AND recording_id = ? AND state != 'deleted'")
+        .bind(now, principal.owner, recordingId),
+      eventStatement(env, principal.owner, "recording.deleted", recordingId, -1, { reason: "client_delete" }, now),
+    ]);
   }
 
   // 尽力删除 R2 分块对象（契约 §4.11；失败不影响幂等语义）。
@@ -211,18 +207,39 @@ export async function handleFinish(request: Request, env: Env, recordingId: stri
   const totalSamples = intField(body, "total_samples", 1, Number.MAX_SAFE_INTEGER);
   const totalDurationMs = intField(body, "total_duration_ms", 1, Number.MAX_SAFE_INTEGER);
 
-  const rec = await loadRecording(env, principal.owner, recordingId);
-  if (!rec || rec.state === "deleted") throw new ApiError("recording_not_found", "recording does not exist for this owner");
-
-  // 同 body 重放 → 200 且不重复发事件（契约 §4.5）。
-  if (rec.state === "complete") {
-    if (rec.total_chunks === totalChunks && rec.total_samples === totalSamples && rec.total_duration_ms === totalDurationMs) {
-      return json({ state: "complete", total_chunks: totalChunks, total_samples: totalSamples, durable: true });
+  const replay = (rec: RecordingRow | null): Response | null => {
+    if (!rec || rec.state === "deleted") throw new ApiError("recording_not_found", "recording does not exist for this owner");
+    if (rec.state === "recording") return null;
+    if (rec.total_chunks !== totalChunks || rec.total_samples !== totalSamples || rec.total_duration_ms !== totalDurationMs) {
+      throw new ApiError("conflict_payload", "recording already complete with different totals");
     }
-    throw new ApiError("conflict_payload", "recording already complete with different totals");
-  }
+    return json({ state: "complete", total_chunks: totalChunks, total_samples: totalSamples, durable: true });
+  };
+  const existing = replay(await loadRecording(env, principal.owner, recordingId));
+  if (existing) return existing;
+  validateManifest(await loadChunks(env, principal.owner, recordingId), totalChunks, totalSamples);
 
-  const chunks = await loadChunks(env, principal.owner, recordingId);
+  // Manifest rows are immutable and append-only. Equal count pins the validated snapshot.
+  const now = new Date().toISOString();
+  const [update] = await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE recordings SET state = 'complete', finished_at = ?, total_chunks = ?, total_samples = ?, total_duration_ms = ? " +
+        "WHERE owner = ? AND recording_id = ? AND state = 'recording' AND " +
+        "(SELECT COUNT(*) FROM chunks WHERE owner = recordings.owner AND recording_id = recordings.recording_id) = ?",
+    ).bind(now, totalChunks, totalSamples, totalDurationMs, principal.owner, recordingId, totalChunks),
+    eventStatement(env, principal.owner, "recording.finished", recordingId, -1,
+      { total_chunks: totalChunks, total_samples: totalSamples, total_duration_ms: totalDurationMs }, now),
+  ]);
+  if (update.meta.changes === 0) {
+    const raced = replay(await loadRecording(env, principal.owner, recordingId));
+    if (raced) return raced;
+    validateManifest(await loadChunks(env, principal.owner, recordingId), totalChunks, totalSamples);
+    throw new ApiError("internal", "finish update did not persist");
+  }
+  return json({ state: "complete", total_chunks: totalChunks, total_samples: totalSamples, durable: true });
+}
+
+function validateManifest(chunks: ChunkRow[], totalChunks: number, totalSamples: number): void {
 
   // 缺口优先于总量校验（契约向量 finish_gap：部分上传 → sequence_gap）。
   // chunks 按 seq 升序返回；单趟扫描找出 [0, totalChunks) 内缺失的 seq。
@@ -248,10 +265,10 @@ export async function handleFinish(request: Request, env: Env, recordingId: stri
     throw new ApiError("conflict_payload", "sum of chunk sample_count does not match total_samples",
       { sum_samples: sumSamples, total_samples: totalSamples });
   }
-  // offset 链：offset[0] == 0 且 offset[i] == offset[i-1] + count[i-1]；末块不参与链校验（契约 §4.5）。
+  // offset 链包含末块（契约 §4.5）。
   const badOffsets: number[] = [];
   if (chunks.length > 0 && chunks[0]!.sample_offset !== 0) badOffsets.push(chunks[0]!.seq);
-  for (let i = 1; i < chunks.length - 1; i++) {
+  for (let i = 1; i < chunks.length; i++) {
     const prev = chunks[i - 1]!;
     const cur = chunks[i]!;
     if (cur.sample_offset !== prev.sample_offset + prev.sample_count) badOffsets.push(cur.seq);
@@ -259,25 +276,4 @@ export async function handleFinish(request: Request, env: Env, recordingId: stri
   if (badOffsets.length > 0) {
     throw new ApiError("conflict_payload", "sample_offset chain is discontinuous", { bad_offset_sequences: badOffsets });
   }
-
-  const now = new Date().toISOString();
-  try {
-    await env.DB.batch([
-      env.DB.prepare(
-        "UPDATE recordings SET state = 'complete', finished_at = ?, total_chunks = ?, total_samples = ?, total_duration_ms = ? " +
-          "WHERE owner = ? AND recording_id = ? AND state = 'recording'",
-      ).bind(now, totalChunks, totalSamples, totalDurationMs, principal.owner, recordingId),
-      eventStatement(env, principal.owner, "recording.finished", recordingId, -1,
-        { total_chunks: totalChunks, total_samples: totalSamples, total_duration_ms: totalDurationMs }, now),
-    ]);
-  } catch (err) {
-    // 并发重复 finish：读回状态，同 totals → 幂等 200。
-    const raced = await loadRecording(env, principal.owner, recordingId);
-    if (raced && raced.state === "complete" && raced.total_chunks === totalChunks &&
-        raced.total_samples === totalSamples && raced.total_duration_ms === totalDurationMs) {
-      return json({ state: "complete", total_chunks: totalChunks, total_samples: totalSamples, durable: true });
-    }
-    throw err;
-  }
-  return json({ state: "complete", total_chunks: totalChunks, total_samples: totalSamples, durable: true });
 }

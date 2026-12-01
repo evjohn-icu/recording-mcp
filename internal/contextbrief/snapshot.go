@@ -8,12 +8,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"recordingmcp/internal/memory"
+	"recordingmcp/internal/memorylink"
 )
 
-type Queryer interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
 type SourceRef struct {
 	Kind           string `json:"kind"`
 	SourceID       string `json:"source_id"`
@@ -66,80 +65,47 @@ func Entries(r Result) []Entry {
 	out = append(out, r.Sections.ChangesConflicts...)
 	return append(out, r.Sections.Unknowns...)
 }
-func snapshotSources(ctx context.Context, q Queryer, r Result) ([]SourceRef, error) {
+func snapshotSources(ctx context.Context, tx *sql.Tx, r Result) ([]SourceRef, error) {
 	sources := []SourceRef{}
 	selected := make(map[string]Entry)
 	for _, e := range Entries(r) {
 		selected[e.ID] = e
 	}
-	turnIDs := make([]any, 0, len(r.Evidence))
+	turnIDs := make([]string, 0, len(r.Evidence))
 	for _, ev := range r.Evidence {
 		version := sha256.Sum256(mustJSON(ev))
 		sources = append(sources, SourceRef{Kind: "turn", SourceID: ev.TurnID, SourceVersion: ev.SourceAttachmentID + "@" + ev.TranscriptRevision + "#" + hex.EncodeToString(version[:]), ConversationID: ev.ConversationID})
 		turnIDs = append(turnIDs, ev.TurnID)
 	}
-	inClause := placeholdersOrNull(len(turnIDs))
-	rows, err := q.QueryContext(ctx, `SELECT id,annotation_version,conversation_id FROM notes WHERE EXISTS(SELECT 1 FROM note_evidence ne WHERE ne.note_id=notes.id AND ne.turn_id IN (`+inClause+`)) ORDER BY id`, turnIDs...)
+	notes, err := memory.BriefCitingNotes(ctx, tx, turnIDs)
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var id, v, c string
-		if err = rows.Scan(&id, &v, &c); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if entry, ok := selected["note:"+shortHash(id)]; ok {
+	for _, n := range notes {
+		if entry, ok := selected["note:"+shortHash(n.ID)]; ok {
 			version := sha256.Sum256(mustJSON(entry))
-			sources = append(sources, SourceRef{Kind: "note", SourceID: id, SourceVersion: v + "#" + hex.EncodeToString(version[:]), ConversationID: c})
+			sources = append(sources, SourceRef{Kind: "note", SourceID: n.ID, SourceVersion: n.Version + "#" + hex.EncodeToString(version[:]), ConversationID: n.ConversationID})
 		}
 	}
-	err = rows.Err()
-	rows.Close()
+	highlights, err := memory.BriefCitingHighlights(ctx, tx, turnIDs)
 	if err != nil {
 		return nil, err
 	}
-	rows, err = q.QueryContext(ctx, `SELECT id,version,conversation_id FROM memory_highlights WHERE EXISTS(SELECT 1 FROM attachment_turns at WHERE at.attachment_id=memory_highlights.source_attachment_id AND at.turn_id IN (`+inClause+`)) ORDER BY id`, turnIDs...)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var id, c string
-		var v int64
-		if err = rows.Scan(&id, &v, &c); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if entry, ok := selected["highlight:"+shortHash(id)]; ok {
+	for _, h := range highlights {
+		if entry, ok := selected["highlight:"+shortHash(h.ID)]; ok {
 			version := sha256.Sum256(mustJSON(entry))
-			sources = append(sources, SourceRef{Kind: "highlight", SourceID: id, SourceVersion: fmt.Sprint(v) + "#" + hex.EncodeToString(version[:]), ConversationID: c})
+			sources = append(sources, SourceRef{Kind: "highlight", SourceID: h.ID, SourceVersion: fmt.Sprint(h.Version) + "#" + hex.EncodeToString(version[:]), ConversationID: h.ConversationID})
 		}
 	}
-	err = rows.Err()
-	rows.Close()
+	links, err := memorylink.BriefLinkSources(ctx, tx, turnIDs)
 	if err != nil {
 		return nil, err
 	}
-	rows, err = q.QueryContext(ctx, `SELECT id,status,reason,evidence_turn_ids_json,confidence FROM memory_links WHERE EXISTS(SELECT 1 FROM json_each(memory_links.evidence_turn_ids_json) e WHERE e.value IN (`+inClause+`)) ORDER BY id`, turnIDs...)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var id, status, reason, evidence string
-		var confidence float64
-		if err = rows.Scan(&id, &status, &reason, &evidence, &confidence); err != nil {
-			rows.Close()
-			return nil, err
+	for _, l := range links {
+		if _, ok := selected["link:"+shortHash(l.ID)]; ok {
+			sum := sha256.Sum256([]byte(strings.Join([]string{l.Status, l.Reason, l.EvidenceTurnIDsJSON, fmt.Sprint(l.Confidence)}, "\x00")))
+			sources = append(sources, SourceRef{Kind: "link", SourceID: l.ID, SourceVersion: hex.EncodeToString(sum[:])[:16]})
 		}
-		if _, ok := selected["link:"+shortHash(id)]; ok {
-			sum := sha256.Sum256([]byte(strings.Join([]string{status, reason, evidence, fmt.Sprint(confidence)}, "\x00")))
-			sources = append(sources, SourceRef{Kind: "link", SourceID: id, SourceVersion: hex.EncodeToString(sum[:])[:16]})
-		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
 	}
 	sort.Slice(sources, func(i, j int) bool {
 		if sources[i].Kind != sources[j].Kind {

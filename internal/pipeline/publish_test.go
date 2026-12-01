@@ -165,7 +165,7 @@ func TestPublishHandlerCommitsAndReplays(t *testing.T) {
 	candidateIDs := insertValidated(t, db, conv, "run-1")
 	job := claimPublishJob(t, db, conv, "run-1")
 
-	h := &PublishHandler{DB: db, Store: store, ProcessorVersion: "publish-v1"}
+	h := &PublishHandler{DB: db, Store: store}
 	result, err := h.Execute(ctx, job)
 	if err != nil {
 		t.Fatalf("publish: %v", err)
@@ -459,7 +459,7 @@ func TestPublishExcludesStaleCandidates(t *testing.T) {
 	}
 
 	job := claimPublishJob(t, db, conv, "run-1")
-	h := &PublishHandler{DB: db, Store: store, ProcessorVersion: "publish-v1"}
+	h := &PublishHandler{DB: db, Store: store}
 	result, err := h.Execute(ctx, job)
 	if err != nil {
 		t.Fatalf("publish: %v", err)
@@ -522,7 +522,7 @@ func TestPublishRetryDoesNotDuplicateNotes(t *testing.T) {
 	wantVersion := "auto-" + sha256Hex(ids[0], 12)
 
 	job := claimPublishJob(t, db, conv, "run-1")
-	h := &PublishHandler{DB: db, Store: store, ProcessorVersion: "publish-v1"}
+	h := &PublishHandler{DB: db, Store: store}
 
 	first, err := h.Execute(ctx, job)
 	if err != nil {
@@ -598,7 +598,7 @@ func TestPublicationConflictRespectsStaleInput(t *testing.T) {
 	}
 	aID, bID := ids[0], ids[1]
 
-	h := &PublishHandler{DB: db, Store: store, ProcessorVersion: "publish-v1"}
+	h := &PublishHandler{DB: db, Store: store}
 
 	// A caller holding a stale expected version must be rejected and recorded
 	// as a conflict, leaving the annotations untouched.

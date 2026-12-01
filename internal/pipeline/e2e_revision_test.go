@@ -93,7 +93,7 @@ func TestEndToEndSupersedeReprocess(t *testing.T) {
 	if _, err := extract.Execute(ctx, e2eClaim(t, db, "extract")); err != nil {
 		t.Fatalf("extract v1: %v", err)
 	}
-	publish := &PublishHandler{DB: db, Store: store, ProcessorVersion: "extract-v1"}
+	publish := &PublishHandler{DB: db, Store: store}
 	firstRef, err := publish.Execute(ctx, e2eClaim(t, db, "publish"))
 	if err != nil {
 		t.Fatalf("publish v1: %v", err)

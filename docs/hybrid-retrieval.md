@@ -16,7 +16,7 @@
 | 导航查询 | `internal/memory/store.go` | `Store.Query`（:348） | 按 conversation/topic/recording/speaker 过滤读取 turns 与 notes，同样内联 stale/ambient 子句，并用 `literalMatch` 做可选子串收窄。 |
 | 组装入口 | `internal/contextbuild/build.go` | `Build`（:250） | 依次执行字面召回 → topic/conversation 导航 → 已确认链接扩展 → 排序去重 → 预算 → 证据窗口 → 可选重排，全部候选经 `addItem` 进入 `candidateSet`。 |
 | 作用域硬过滤 | `internal/contextbuild/scope.go` | `requestScope.allows` | 每个候选在进入集合前检查 conversation/topic/time；时间未知的会话在有界请求中被排除。 |
-| 已确认链接遍历 | `internal/contextbuild/build.go`（步骤 3） | `pipeline.ListLinks`（`internal/pipeline/associations.go:555`） | 仅 `status=confirmed` 且 `!link.Stale` 的链接参与导航；proposed/rejected 不参与。 |
+| 已确认链接遍历 | `internal/contextbuild/build.go`（步骤 3） | `memorylink.ListLinks`（`internal/memorylink/associations.go`） | 仅 `status=confirmed` 且 `!link.Stale` 的链接参与导航；proposed/rejected 不参与。 |
 | 说话人投影 | `internal/memory/speakers.go` | `Store.SpeakerProjection`（:420） | 按 (recording, transcript revision) 投影 confirmed 绑定到 person id，`speakerProjectionCache`（`store.go:604`）缓存结果。 |
 | ambient 过滤 | `internal/turnclass/turnclass.go`、检索 SQL | `turn_classes` + 三处 SQL 子句 | 轮次 ambient 由 `turn_classes.class='ambient'` 决定；笔记 ambient 由 ordinal 0 的证据轮次决定。 |
 | stale 过滤 | `internal/memory/turnscope.go` | `CurrentTurnPredicate` / `NoteStalePredicate` | 轮次 stale 来自 `attachment_turns JOIN source_attachments.active=0`；笔记 stale 来自 `derived_artifacts.stale=1`。 |
@@ -30,7 +30,7 @@ MCP 输入 → `Package` 的有序流水线（每一步都命名了实现函数�
 1. **字面召回** `Store.SearchMemory`（`retrieval.go:513`）→ `addHits`（`build.go`）。
 2. **语义召回**（本轮新增）`semantic.SemanticRetriever.Search` → `addItem`（`SourceSemantic`）。
 3. **导航** `Store.Query`（`store.go:348`）→ `addQueryPage`（`SourceNav`）。
-4. **已确认链接扩展** `pipeline.ListLinks` → `addQueryPage`（`SourceLink`）。
+4. **已确认链接扩展** `memorylink.ListLinks` → `addQueryPage`（`SourceLink`）。
 5. **排序去重** `candidateSet.sorted` → `dedupeBySourceEvidence`。
 6. **预算** 预算循环（`build.go` 步骤 6）。
 7. **证据窗口** `Store.GetCurrentEvidenceContext`（仅当前轮次）。

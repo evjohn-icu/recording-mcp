@@ -1,6 +1,6 @@
 // cron 回收（wrangler.toml [triggers] 17 3 * * *）：
 //   1) 删除超过 EVENT_RETENTION_DAYS 的事件行；
-//   2) 删除上传超过 24h 但没有 manifest 行的 R2 孤儿对象（r2-after-write 故障残留）；
+//   2) 回收超过 24h 且没有 manifest 的 R2 孤儿音频，保留零字节标记用于条件重传；
 //   3) 清理 1h 前的 rate_counters 固定窗口。
 
 import type { Env } from "./index";
@@ -20,13 +20,28 @@ export async function runReconcile(env: Env): Promise<void> {
   let cursor: string | undefined = undefined;
   for (;;) {
     const page = await env.AUDIO.list(cursor === undefined ? {} : { cursor });
-    const orphans: string[] = [];
     for (const object of page.objects) {
-      if (now.getTime() - object.uploaded.getTime() <= ORPHAN_GRACE_MS) continue;
-      const row = await env.DB.prepare("SELECT seq FROM chunks WHERE r2_key = ?").bind(object.key).first<{ seq: number }>();
-      if (!row) orphans.push(object.key);
+      const uploaded = object.uploaded.getTime();
+      if (object.size === 0 || now.getTime() - uploaded <= ORPHAN_GRACE_MS) continue;
+      // R2 timestamps have millisecond resolution. Include a millisecond of margin
+      // in both the claim and the R2 cutoff so the listed generation is eligible.
+      const cutoff = uploaded + 1;
+
+      // Fence this generation against manifest commits before touching its bytes.
+      // Repeating the claim also resumes collection after a worker interruption.
+      const claim = await env.DB.prepare(
+        "INSERT INTO orphan_gc(r2_key, uploaded_through_ms) SELECT ?, ? WHERE NOT EXISTS " +
+          "(SELECT 1 FROM chunks WHERE r2_key = ?) ON CONFLICT(r2_key) DO UPDATE SET " +
+          "uploaded_through_ms = MAX(orphan_gc.uploaded_through_ms, excluded.uploaded_through_ms)",
+      ).bind(object.key, cutoff, object.key).run();
+      if (claim.meta.changes === 0) continue;
+
+      // R2 delete has no generation precondition. A late collector may replace only
+      // an object at or below its own claim, even after a retry restored identical PCM.
+      await env.AUDIO.put(object.key, new Uint8Array(0), {
+        onlyIf: { uploadedBefore: new Date(cutoff), secondsGranularity: false },
+      });
     }
-    if (orphans.length > 0) await env.AUDIO.delete(orphans);
     if (!page.truncated) break;
     cursor = page.cursor;
   }

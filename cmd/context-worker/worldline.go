@@ -9,6 +9,7 @@ import (
 
 	"recordingmcp/internal/app"
 	"recordingmcp/internal/decision"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/plane"
 	"recordingmcp/internal/process"
@@ -35,7 +36,7 @@ func routeWorldlineJobs(next worker.Executor, worldline worker.Executor) worker.
 	return &worldlineStageRouter{next: next, worldline: worldline}
 }
 func (r *worldlineStageRouter) Execute(ctx context.Context, job process.Job) (string, error) {
-	if job.Stage == "worldline" {
+	if job.Stage == jobproto.StageWorldline {
 		return r.worldline.Execute(ctx, job)
 	}
 	return r.next.Execute(ctx, job)
@@ -45,7 +46,7 @@ func (e *WorldlineJobExecutor) Execute(ctx context.Context, job process.Job) (st
 	if e == nil || e.Store == nil || strings.TrimSpace(e.Scope) == "" || strings.TrimSpace(e.EventsPath) == "" {
 		return "", errors.New("worldline worker requires a scoped store and event plane")
 	}
-	if job.Stage != "worldline" {
+	if job.Stage != jobproto.StageWorldline {
 		return "", fmt.Errorf("worldline worker cannot handle stage %q", job.Stage)
 	}
 	var payload struct {

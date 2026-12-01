@@ -223,6 +223,34 @@ class IngestApiTest {
     }
 
     @Test
+    fun `finish preserves the final offset conflict from the shared vector`() {
+        val vector = Json.parseToJsonElement(ContractVectors.read("finish_bad_last_offset.json")).jsonObject
+        val body = vector.getValue("json_body").jsonObject
+        val code = vector.getValue("expected_error").jsonPrimitive.content
+        val details = vector.getValue("expected_details").jsonObject
+        enqueueJson(
+            """{"error":{"code":"$code","message":"sample_offset chain is discontinuous","details":$details}}""",
+            code = vector.getValue("expected_status").jsonPrimitive.content.toInt(),
+        )
+        val error = assertThrows(ApiError::class.java) {
+            runBlocking {
+                api().finish(
+                    "r1",
+                    FinishRequest(
+                        totalChunks = body.getValue("total_chunks").jsonPrimitive.content.toInt(),
+                        totalSamples = body.getValue("total_samples").jsonPrimitive.content.toLong(),
+                        totalDurationMs = body.getValue("total_duration_ms").jsonPrimitive.content.toLong(),
+                    ),
+                )
+            }
+        }
+        assertEquals(409, error.status)
+        assertEquals("conflict_payload", error.code)
+        assertEquals(details, error.details)
+        assertTrue(error.isPermanent)
+    }
+
+    @Test
     fun `permanent vs retryable code classification`() {
         for (code in ApiError.PERMANENT_CODES) {
             assertTrue(code, ApiError(400, code, "").isPermanent)

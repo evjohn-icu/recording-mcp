@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/contextbrief"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
 	"recordingmcp/internal/worker"
@@ -175,7 +176,7 @@ func (h *Handler) commitResultWithDropped(ctx context.Context, job process.Job, 
 
 func requireLease(ctx context.Context, tx *sql.Tx, job process.Job) error {
 	var owned bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE id=? AND stage='consolidate' AND status='running' AND lease_token=? AND lease_expires_at>?)`, job.ID, job.LeaseToken, time.Now().UnixMilli()).Scan(&owned)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE id=? AND stage=? AND status='running' AND lease_token=? AND lease_expires_at>?)`, job.ID, jobproto.StageConsolidate, job.LeaseToken, time.Now().UnixMilli()).Scan(&owned)
 	if err != nil {
 		return err
 	}

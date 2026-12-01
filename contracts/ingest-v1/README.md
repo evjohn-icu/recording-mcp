@@ -82,10 +82,13 @@
 | 缺失序列 | 永远不得 complete |
 | 重复/乱序上传 | 允许且幂等 |
 | durable ACK | 仅当 R2 对象 + manifest 行 + 事件行三者全部持久化后才返回 200 |
-| R2 写成功 + D1 失败 | 客户端重试：同 R2 key 覆盖写幂等，随后补 D1 → committed |
+| R2 写成功 + D1 失败 | 客户端原样重试：复用同 R2 key 下已保存的相同字节，随后补 D1 → committed；并发异内容不得覆盖已有对象 |
 | D1 提交成功 + 响应丢失 | 客户端重试 → `duplicate:true`，无新事件 |
 | 删除后旧事件重放 | 事件唯一索引阻止重复插入；音频读侧 `404` |
 | 已删除 recording 的后续操作 | `PUT chunk` / `finish` / 音频下载 → `404 recording_not_found`；`POST /v1/recordings` 同元数据重放 → `200 duplicate:true` 且 `state=deleted`（不复活、不产生新事件）；详情返回 tombstone（`state=deleted`） |
+| 并发上传同一分块 | 相同字节幂等成功且只有一个 committed 事件；不同字节返回 `conflict_checksum`，不得改变已确认的音频 |
+| 上传与 finish / 删除并发 | 新分块的 manifest 与事件只能在录音仍接受上传时提交；finish 必须按提交时的完整 manifest 校验；删除提交后不得产生新的 committed / finished 事件 |
+| 删除事务失败 | tombstone 与 deleted 事件未提交时返回错误，保留已确认的 R2 音频供重试 |
 
 持久化证据只认 R2 对象 + D1 行；内存、WebSocket、队列状态一律不算（本版本不使用 Queues/Durable Objects）。
 
@@ -118,7 +121,7 @@
 - `pcm_1s_440hz.json` / `pcm_1s_silence.json` — 16000 采样（1 s）PCM，含 base64、sha256、首尾 8 字节 hex。
 - `chunk_meta_ok.json` — seq 0 的 `X-Chunk-Meta` base64url 字面量。
 - `put_chunk_ok.json` / `put_chunk_duplicate.json` / `put_chunk_conflict.json` — chunk 上传三种分支。
-- `finish_gap.json` / `finish_ok.json` — finish 缺口与成功。
+- `finish_gap.json` / `finish_ok.json` — finish 缺口与成功；`finish_bad_last_offset.json` 用机器可读的 `setup_chunks` 记录末块 offset 断链，必须返回 `conflict_payload`、不产生 finished 事件且保持 recording。
 - `sync_page.json` / `cursor_expired.json` — 同步分页与游标过期。
 - `error_codes.json` — 错误码 → HTTP 状态全表 + 错误体形状。
 

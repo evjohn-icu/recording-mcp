@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"recordingmcp/internal/pipeline"
+	"recordingmcp/internal/memorylink"
 	"recordingmcp/internal/semantic"
 )
 
@@ -223,8 +223,12 @@ func TestSupersededRevisionEmbeddingDoesNotLeak(t *testing.T) {
 	f.ingest("seg-rev", "rev-2", "rev-1", "utt-1", "搬迁计划修订版说明")
 
 	retriever := &semantic.SQLiteRetriever{DB: f.db, Provider: semantic.NewHashProvider(64)}
-	if ok, err := retriever.Ready(context.Background()); err != nil || !ok {
-		t.Fatalf("retriever not ready after indexing: ok=%v err=%v", ok, err)
+	if ok, err := retriever.Ready(context.Background()); err != nil || ok {
+		t.Fatalf("only superseded vectors must not be ready: ok=%v err=%v", ok, err)
+	}
+	hits, err := retriever.Search(context.Background(), "搬迁计划初稿说明", semantic.SearchOptions{})
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("superseded-only semantic search = %v, err=%v", hits, err)
 	}
 	pkg := f.buildSemantic(retriever, Request{Query: "搬迁计划初稿说明"})
 
@@ -235,6 +239,19 @@ func TestSupersededRevisionEmbeddingDoesNotLeak(t *testing.T) {
 		if hit == rev1 {
 			t.Fatalf("superseded revision in semantic hit ids: %v", pkg.Trace.Semantic.HitIDs)
 		}
+	}
+	// Once the replacement is indexed the branch must recover and expose only
+	// the current revision, so treating the old index as empty cannot mask a
+	// permanently disabled semantic branch.
+	if _, err := ix.IndexAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := retriever.Ready(context.Background()); err != nil || !ok {
+		t.Fatalf("replacement index readiness=%v err=%v", ok, err)
+	}
+	rebuilt := f.buildSemantic(retriever, Request{Query: "搬迁计划修订版说明"})
+	if !containsString(rebuilt.Trace.Semantic.HitIDs, f.ingestedTurnID("seg-rev", "rev-2")) || containsString(rebuilt.Trace.Semantic.HitIDs, rev1) {
+		t.Fatalf("replacement semantic hits=%v", rebuilt.Trace.Semantic.HitIDs)
 	}
 }
 
@@ -253,7 +270,7 @@ func TestConfirmedLinkAssistsRetrieval(t *testing.T) {
 	f.turn("t:b", "conv:b", "rec:b", 0, 1000, nil, "招聘预算分摊")
 	f.note("n:a", "conv:a", "observation", "预算评审启动会议纪要", []string{"topic:a"}, []string{"t:a"})
 	f.note("n:b", "conv:b", "observation", "招聘预算分摊纪要", []string{"topic:b"}, []string{"t:b"})
-	f.topicLink("topic:a", "topic:b", "follow_up", []string{"t:a"}, pipeline.ReviewConfirm)
+	f.topicLink("topic:a", "topic:b", "follow_up", []string{"t:a"}, memorylink.ReviewConfirm)
 
 	pkg := f.buildSemantic(nil, Request{Query: "预算评审启动"})
 

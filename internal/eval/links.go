@@ -8,7 +8,7 @@ import (
 	"os"
 	"time"
 
-	"recordingmcp/internal/pipeline"
+	"recordingmcp/internal/memorylink"
 )
 
 // linkFile is the top-level shape of fixtures/eval/links.json.
@@ -69,7 +69,7 @@ func applyLinks(ctx context.Context, db *sql.DB, fixtures []linkFixture, now tim
 	if len(fixtures) == 0 {
 		return nil, nil
 	}
-	proposals := make([]pipeline.LinkProposal, 0, len(fixtures))
+	proposals := make([]memorylink.LinkProposal, 0, len(fixtures))
 	ids := make([]string, 0, len(fixtures))
 	for _, f := range fixtures {
 		fromTopic, err := resolveTopicRef(ctx, db, f.FromTurnRef)
@@ -88,7 +88,7 @@ func applyLinks(ctx context.Context, db *sql.DB, fixtures []linkFixture, now tim
 			}
 			evidence = appendUnique(evidence, id)
 		}
-		proposals = append(proposals, pipeline.LinkProposal{
+		proposals = append(proposals, memorylink.LinkProposal{
 			Kind:            "topic_link",
 			FromTopicID:     fromTopic,
 			ToTopicID:       toTopic,
@@ -99,11 +99,11 @@ func applyLinks(ctx context.Context, db *sql.DB, fixtures []linkFixture, now tim
 		})
 		ids = append(ids, f.ID)
 	}
-	validated, err := pipeline.ValidateTopicLinks(ctx, db, proposals)
+	validated, err := memorylink.ValidateTopicLinks(ctx, db, proposals)
 	if err != nil {
 		return nil, fmt.Errorf("validate links: %w", err)
 	}
-	inserted, err := pipeline.InsertLinks(ctx, db, "eval-harness", validated, now)
+	inserted, err := memorylink.InsertLinks(ctx, db, "eval-harness", validated, now)
 	if err != nil {
 		return nil, fmt.Errorf("insert links: %w", err)
 	}
@@ -112,18 +112,18 @@ func applyLinks(ctx context.Context, db *sql.DB, fixtures []linkFixture, now tim
 	out := make([]AppliedLink, 0, len(fixtures))
 	insertedByIndex := len(inserted) == len(fixtures)
 	for i, f := range fixtures {
-		if validated[i].Status != "validated" {
+		if validated[i].Status != memorylink.LinkStatusValidated {
 			return nil, fmt.Errorf("link %q rejected: %s", f.ID, validated[i].RejectionReason)
 		}
 		if !insertedByIndex {
 			return nil, fmt.Errorf("link %q: unexpected insert outcome count %d for %d fixtures", f.ID, len(inserted), len(fixtures))
 		}
-		status := pipeline.LinkStatusProposed
+		status := memorylink.LinkStatusProposed
 		if f.Confirm {
-			if _, err := pipeline.ReviewLink(ctx, db, inserted[i].ID, pipeline.ReviewConfirm); err != nil {
+			if _, err := memorylink.ReviewLink(ctx, db, inserted[i].ID, memorylink.ReviewConfirm); err != nil {
 				return nil, fmt.Errorf("confirm link %q: %w", f.ID, err)
 			}
-			status = pipeline.LinkStatusConfirmed
+			status = memorylink.LinkStatusConfirmed
 		}
 		out = append(out, AppliedLink{
 			FixtureID: f.ID,

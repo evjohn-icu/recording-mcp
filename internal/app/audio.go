@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -18,56 +17,6 @@ import (
 // bytes per millisecond of recording time (contracts/ingest-v1/README.md).
 const pcmBytesPerMS = 32
 
-// syncRow is the local download state of one provider recording, resolved
-// through the source_attachments provenance bridge:
-//
-//	memory recording id M <- source_attachments.recording_id
-//	provider pair (R,D)   <- json_extract(source_json,'$.recording_id'/'$.device_id')
-//	sync_recordings       <- (recording_id=R, device_id=D)
-//
-// The memory id is a hash and sync_recordings stores the provider UUID, so no
-// direct join exists; recordings.source_file is caller-supplied text and is
-// never used to locate a file.
-type syncRow struct {
-	providerRecordingID string
-	deviceID            string
-	state               string
-	stitchedPath        sql.NullString // sync_recordings.stitched_path is nullable
-}
-
-// syncRowForRecording returns ok=false when the recording has no context-sync
-// provenance or no matching sync row.
-func (s *Service) syncRowForRecording(ctx context.Context, conversationID, memoryRecordingID string) (syncRow, bool, error) {
-	var device, provider sql.NullString
-	err := s.Store.DB().QueryRowContext(ctx,
-		`SELECT json_extract(source_json,'$.device_id'), json_extract(source_json,'$.recording_id')
-		 FROM source_attachments WHERE conversation_id=? AND recording_id=? ORDER BY id LIMIT 1`,
-		conversationID, memoryRecordingID).Scan(&device, &provider)
-	if errors.Is(err, sql.ErrNoRows) {
-		return syncRow{}, false, nil
-	}
-	if err != nil {
-		return syncRow{}, false, err
-	}
-	if !device.Valid || !provider.Valid || strings.TrimSpace(device.String) == "" || strings.TrimSpace(provider.String) == "" {
-		return syncRow{}, false, nil
-	}
-	if memory.RecordingID(device.String, provider.String) != memoryRecordingID {
-		return syncRow{}, false, nil
-	}
-	row := syncRow{providerRecordingID: provider.String, deviceID: device.String}
-	err = s.Store.DB().QueryRowContext(ctx,
-		`SELECT state, stitched_path FROM sync_recordings WHERE recording_id=? AND device_id=?`,
-		row.providerRecordingID, row.deviceID).Scan(&row.state, &row.stitchedPath)
-	if errors.Is(err, sql.ErrNoRows) {
-		return syncRow{}, false, nil
-	}
-	if err != nil {
-		return syncRow{}, false, err
-	}
-	return row, true, nil
-}
-
 // audioSource is the availability of one recording's local audio, resolved
 // once per request. state is one of available|deleted|missing|unavailable.
 type audioSource struct {
@@ -78,28 +27,28 @@ type audioSource struct {
 
 func (s *Service) newAudioSource(ctx context.Context, conversationID, recordingID string) (audioSource, error) {
 	src := audioSource{state: AudioUnavailable}
-	var cleanupPending bool
-	if err := s.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forget_tombstones WHERE (recording_id=? OR (scope='conversation' AND conversation_id=?)) AND status!='complete')`, recordingID, conversationID).Scan(&cleanupPending); err != nil {
+	cleanupPending, err := s.Store.ForgetCleanupPending(ctx, recordingID, conversationID)
+	if err != nil {
 		return src, err
 	}
 	if cleanupPending {
 		return src, nil
 	}
-	row, ok, err := s.syncRowForRecording(ctx, conversationID, recordingID)
+	row, ok, err := s.Store.SyncAudioState(ctx, conversationID, recordingID)
 	if err != nil {
 		return src, err
 	}
 	if !ok {
 		return src, nil
 	}
-	if row.state == "deleted" {
+	if row.State == "deleted" {
 		src.state = AudioDeleted
 		return src, nil
 	}
-	if !row.stitchedPath.Valid || strings.TrimSpace(row.stitchedPath.String) == "" {
+	if !row.StitchedPath.Valid || strings.TrimSpace(row.StitchedPath.String) == "" {
 		return src, nil
 	}
-	path, size, ok := s.resolveAudioPath(row.stitchedPath.String)
+	path, size, ok := s.resolveAudioPath(row.StitchedPath.String)
 	if !ok {
 		src.state = AudioMissing
 		return src, nil
@@ -216,21 +165,17 @@ func (s *Service) AudioClip(ctx context.Context, turnID string) (*AudioClip, err
 	if strings.TrimSpace(turnID) == "" {
 		return nil, validationError("turn_id is required")
 	}
-	var conversationID, recordingID string
-	var start, end sql.NullInt64
-	err := s.Store.DB().QueryRowContext(ctx,
-		`SELECT conversation_id, recording_id, global_start_ms, global_end_ms FROM turns t WHERE t.id=? AND `+memory.CurrentTurnPredicate("t"),
-		turnID).Scan(&conversationID, &recordingID, &start, &end)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, notFoundError("turn not found: " + turnID)
-	}
+	turn, err := s.Store.TurnAudioWindow(ctx, turnID)
 	if err != nil {
+		if errors.Is(err, memory.ErrNotFound) {
+			return nil, notFoundError("turn not found: " + turnID)
+		}
 		return nil, err
 	}
-	if !start.Valid || !end.Valid {
+	if !turn.StartMS.Valid || !turn.EndMS.Valid {
 		return nil, audioError(CodeAudioOffsetUnknown, "该片段缺少时间信息，无法定位音频", 409)
 	}
-	src, err := s.newAudioSource(ctx, conversationID, recordingID)
+	src, err := s.newAudioSource(ctx, turn.ConversationID, turn.RecordingID)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +187,7 @@ func (s *Service) AudioClip(ctx context.Context, turnID string) (*AudioClip, err
 	case AudioUnavailable:
 		return nil, audioError(CodeAudioUnavailable, "此录音没有本地音频", 404)
 	}
-	from, to, ok := src.clipBounds(&start.Int64, &end.Int64)
+	from, to, ok := src.clipBounds(&turn.StartMS.Int64, &turn.EndMS.Int64)
 	if !ok {
 		return nil, audioError(CodeAudioOffsetOutOfRange, "音频时间超出录音范围", 409)
 	}
@@ -269,7 +214,7 @@ func (s *Service) AudioClip(ctx context.Context, turnID string) (*AudioClip, err
 		return nil, audioError(CodeAudioMissing, "本机找不到音频文件", 404)
 	}
 	handedOff = true
-	return &AudioClip{release: release, RecordingID: recordingID, StartMS: start.Int64, EndMS: end.Int64, PCM: f, Size: to - from}, nil
+	return &AudioClip{release: release, RecordingID: turn.RecordingID, StartMS: turn.StartMS.Int64, EndMS: turn.EndMS.Int64, PCM: f, Size: to - from}, nil
 }
 
 // WriteWAVHeader writes the 44-byte RIFF/WAVE header of 16 kHz mono s16le PCM

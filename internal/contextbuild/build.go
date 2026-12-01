@@ -25,8 +25,9 @@ import (
 	"unicode/utf8"
 
 	"recordingmcp/internal/decision"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
-	"recordingmcp/internal/pipeline"
+	"recordingmcp/internal/memorylink"
 	"recordingmcp/internal/semantic"
 )
 
@@ -54,8 +55,6 @@ const (
 	defaultRerankPool   = 64
 	maxRerankPool       = 128
 	maxRerankInputBytes = 64 * 1024
-
-	analysisProcessorVersion = "extract-v1"
 
 	degradeNoReranker = "decision rerank not configured; deterministic assembly"
 )
@@ -967,8 +966,8 @@ func Build(ctx context.Context, deps Deps, req Request) (Package, error) {
 	linkTopics := firstN(candidates.topicIDs(), maxLinkTopics)
 	seenLinks := map[string]bool{}
 	for _, tid := range linkTopics {
-		links, err := pipeline.ListLinks(ctx, db, pipeline.LinkFilter{
-			Status:  pipeline.LinkStatusConfirmed,
+		links, err := memorylink.ListLinks(ctx, db, memorylink.LinkFilter{
+			Status:  memorylink.LinkStatusConfirmed,
 			TopicID: tid,
 			Limit:   maxLinksPerTopic,
 		})
@@ -2101,7 +2100,7 @@ func kindRank(kind string) int {
 }
 
 // otherTopic returns the topic endpoint of a link that is not tid.
-func otherTopic(link pipeline.MemoryLink, tid string) string {
+func otherTopic(link memorylink.MemoryLink, tid string) string {
 	if link.FromKind == "topic" && link.FromID != tid {
 		return link.FromID
 	}
@@ -2141,7 +2140,7 @@ func collectGaps(ctx context.Context, db *sql.DB, pkg *Package, truncated bool) 
 		if unanalysed > 0 {
 			pkg.Gaps = append(pkg.Gaps, Gap{
 				Kind:   "unanalysed_turns",
-				Detail: fmt.Sprintf("%d turn(s) lack %s analysis coverage", unanalysed, analysisProcessorVersion),
+				Detail: fmt.Sprintf("%d turn(s) lack %s analysis coverage", unanalysed, jobproto.ExtractProcessorVersion),
 			})
 		}
 
@@ -2197,7 +2196,7 @@ func staleArtifactIDs(ctx context.Context, db *sql.DB, conversations []string) (
 
 func unanalysedTurnCount(ctx context.Context, db *sql.DB, conversations []string) (int, error) {
 	query := fmt.Sprintf(`SELECT COUNT(*) FROM turns t WHERE t.conversation_id IN (%s) AND `+memory.CurrentTurnPredicate("t")+` AND NOT EXISTS(SELECT 1 FROM analysis_coverage ac WHERE ac.turn_id=t.id AND ac.processor_version=?)`, placeholders(len(conversations)))
-	args := append(stringsToAny(conversations), analysisProcessorVersion)
+	args := append(stringsToAny(conversations), jobproto.ExtractProcessorVersion)
 	var count int
 	if err := db.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
 		return 0, err

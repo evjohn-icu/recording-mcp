@@ -29,14 +29,14 @@ func TestBriefSurfaceHasFixedSectionsAndNoImplicitConfirmation(t *testing.T) {
 }
 
 func TestExplicitTopicConversationUnionAndPersonIntersection(t *testing.T) {
-	x := rawTurn{conv: "c1", topics: []string{"t1"}, people: []string{"p1"}}
-	if !scopeMatches(Scope{Kind: "project", TopicIDs: []string{"t1"}, ConversationIDs: []string{"c2"}}, x) {
+	x := memory.BriefTurn{ConversationID: "c1", TopicIDs: []string{"t1"}, PersonIDs: []string{"p1"}}
+	if !memory.BriefScopeMatches(memory.BriefScope{Kind: "project", TopicIDs: []string{"t1"}, ConversationIDs: []string{"c2"}}, x) {
 		t.Fatal("topic/conversation scopes must be unioned")
 	}
 	if validate(Request{Scope: Scope{Kind: "project", TopicIDs: []string{"t1"}, PersonIDs: []string{"p1"}}}) == nil {
 		t.Fatal("project scope must reject person ids")
 	}
-	if scopeMatches(Scope{Kind: "project", TopicIDs: []string{"t2"}, ConversationIDs: []string{"c2"}}, x) {
+	if memory.BriefScopeMatches(memory.BriefScope{Kind: "project", TopicIDs: []string{"t2"}, ConversationIDs: []string{"c2"}}, x) {
 		t.Fatal("scope expanded beyond explicit ids")
 	}
 }

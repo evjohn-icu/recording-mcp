@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/ingestvectors"
 	"recordingmcp/internal/memory"
 )
@@ -318,7 +319,7 @@ func newTestStore(t *testing.T) *memory.Store {
 	return store
 }
 
-func newTestEngine(t *testing.T, f *fakeCloud, store *memory.Store, transcriber Transcriber) *Engine {
+func newTestEngine(t *testing.T, f *fakeCloud, store *memory.Store, transcriber asrprovider.Transcriber) *Engine {
 	t.Helper()
 	audioDir := filepath.Join(t.TempDir(), "audio")
 	if err := os.MkdirAll(audioDir, 0o700); err != nil {
@@ -374,7 +375,7 @@ func TestSyncNormalFlow(t *testing.T) {
 	f.seedFinished("rec-1", 2, 32000)
 
 	store := newTestStore(t)
-	e := newTestEngine(t, f, store, FixtureTranscriber{})
+	e := newTestEngine(t, f, store, asrprovider.FixtureTranscriber{})
 	rep := mustRun(t, e)
 
 	if rep.Cursor != 4 || rep.EventsProcessed != 4 || rep.ChunksDownloaded != 2 || rep.RecordingsIngested != 1 || rep.Errors != 0 {
@@ -447,7 +448,7 @@ func TestSyncChecksumMismatchContinues(t *testing.T) {
 	f.seedFinished("rec-good", 1, 16000)
 
 	store := newTestStore(t)
-	e := newTestEngine(t, f, store, FixtureTranscriber{})
+	e := newTestEngine(t, f, store, asrprovider.FixtureTranscriber{})
 	rep := mustRun(t, e)
 
 	state := queryString(t, e.DB, `SELECT state FROM sync_recordings WHERE recording_id='rec-bad'`)
@@ -483,7 +484,7 @@ func TestSyncCursorExpiredSnapshotRecovery(t *testing.T) {
 	f.mu.Unlock()
 
 	store := newTestStore(t)
-	e := newTestEngine(t, f, store, FixtureTranscriber{})
+	e := newTestEngine(t, f, store, asrprovider.FixtureTranscriber{})
 	// A stale cursor older than the retention window triggers 410.
 	if _, err := e.DB.Exec(`INSERT INTO sync_state(id,cursor,updated_at) VALUES(1,1,0)`); err != nil {
 		t.Fatal(err)
@@ -516,7 +517,7 @@ func TestSyncDeletedRemovesLocalAudio(t *testing.T) {
 	f.seedDeleted("rec-1")
 
 	store := newTestStore(t)
-	e := newTestEngine(t, f, store, FixtureTranscriber{})
+	e := newTestEngine(t, f, store, asrprovider.FixtureTranscriber{})
 	rep := mustRun(t, e)
 
 	if rep.Cursor != 3 || rep.EventsProcessed != 3 {
@@ -545,7 +546,7 @@ func TestSyncIncompleteFinishHoldsCursor(t *testing.T) {
 	f.seedFinished("rec-1", 2, 32000) // chunk 1 never arrives
 
 	store := newTestStore(t)
-	e := newTestEngine(t, f, store, FixtureTranscriber{})
+	e := newTestEngine(t, f, store, asrprovider.FixtureTranscriber{})
 	rep := mustRun(t, e)
 
 	if rep.Cursor != 2 {
@@ -591,7 +592,7 @@ func TestSyncTranscriptionPendingSweep(t *testing.T) {
 	}
 
 	// Re-running with a transcriber completes ingestion from the sweep.
-	on := newTestEngine(t, f, store, FixtureTranscriber{})
+	on := newTestEngine(t, f, store, asrprovider.FixtureTranscriber{})
 	rep2 := mustRun(t, on)
 	if rep2.RecordingsIngested != 1 {
 		t.Fatalf("sweep report = %+v", rep2)
@@ -625,7 +626,7 @@ func TestSyncUnknownEventTypeHoldsCursor(t *testing.T) {
 	f.seedCreated("rec-2")
 
 	store := newTestStore(t)
-	e := newTestEngine(t, f, store, FixtureTranscriber{})
+	e := newTestEngine(t, f, store, asrprovider.FixtureTranscriber{})
 	rep := mustRun(t, e)
 
 	if rep.Cursor != 3 {

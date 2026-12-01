@@ -184,6 +184,8 @@ var migrations = []migration{
 	{version: 24, name: "profile-retirement-cleanup", run: applyProfileRetirementCleanup},
 	{version: 25, name: "forget-audio-staging", run: applyForgetAudioStaging},
 	{version: 26, name: "cross-session-consolidation", run: applyConsolidationSchema},
+	speakerTurnMapMigration,
+	{version: 28, name: "runtime-retirement-fences", run: applyRuntimeRetirement},
 }
 
 const schemaMigrationsDDL = `CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);`

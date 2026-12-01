@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"recordingmcp/internal/process"
 	"recordingmcp/internal/web"
+	"recordingmcp/internal/workerstatus"
 )
 
 const outputPath = "web/src/api/generated-runtime.ts"
@@ -27,7 +27,7 @@ func main() {
 		typ  reflect.Type
 	}{
 		{"Capabilities", reflect.TypeFor[web.CapabilitiesResponse]()},
-		{"WorkerHeartbeat", reflect.TypeFor[process.Heartbeat]()},
+		{"WorkerHeartbeat", reflect.TypeFor[workerstatus.Heartbeat]()},
 	} {
 		fmt.Fprintf(&out, "\nexport interface %s {\n", dto.name)
 		writeFields(&out, dto.typ, "  ")

@@ -14,6 +14,7 @@ import (
 	"recordingmcp/internal/contextbuild"
 	"recordingmcp/internal/decision"
 	"recordingmcp/internal/generate"
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/pipeline"
 	"recordingmcp/internal/process"
@@ -1465,13 +1466,13 @@ func drainPipeline(ctx context.Context, db *sql.DB, store *memory.Store) error {
 		DB:               db,
 		Engine:           decision.Synthetic{},
 		Endpoint:         "synthetic://eval/extract",
-		ProcessorVersion: "extract-v1",
+		ProcessorVersion: jobproto.ExtractProcessorVersion,
 		Generator:        generate.Synthetic{},
 	}
-	publish := &pipeline.PublishHandler{DB: db, Store: store, ProcessorVersion: "extract-v1"}
+	publish := &pipeline.PublishHandler{DB: db, Store: store}
 	const maxJobs = 100000
 	for range maxJobs {
-		job, err := claimAny(ctx, db, "extract", "publish")
+		job, err := claimAny(ctx, db, jobproto.StageExtract, jobproto.StagePublish)
 		if err != nil {
 			return err
 		}
@@ -1480,9 +1481,9 @@ func drainPipeline(ctx context.Context, db *sql.DB, store *memory.Store) error {
 		}
 		var ref string
 		switch job.Stage {
-		case "extract":
+		case jobproto.StageExtract:
 			ref, err = extract.Execute(ctx, *job)
-		case "publish":
+		case jobproto.StagePublish:
 			ref, err = publish.Execute(ctx, *job)
 		default:
 			return fmt.Errorf("eval: unexpected stage %q", job.Stage)

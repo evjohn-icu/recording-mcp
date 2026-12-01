@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"recordingmcp/internal/memory"
 	"recordingmcp/internal/retention"
 )
 
@@ -36,14 +37,10 @@ func (s *Service) CleanupRetiredProfile(ctx context.Context, tasksDir string) er
 	if err = s.Store.PurgeRetiredProfile(ctx); err != nil {
 		return err
 	}
-	var busy, pages, checkpointed int
-	if err = s.Store.DB().QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &pages, &checkpointed); err != nil {
-		return err
-	}
-	if busy != 0 {
-		return errors.New("database readers still hold old pages; retry profile cleanup")
-	}
-	if _, err = s.Store.DB().ExecContext(ctx, `VACUUM`); err != nil {
+	if err = s.Store.CompactAfterRedaction(ctx); err != nil {
+		if errors.Is(err, memory.ErrRetentionReaders) {
+			return errors.New("database readers still hold old pages; retry profile cleanup")
+		}
 		return err
 	}
 	release, err := retention.Lock(ctx, s.audioRoot, true)

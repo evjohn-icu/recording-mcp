@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"sort"
 	"strings"
@@ -114,7 +113,7 @@ func (s *Service) ConversationView(ctx context.Context, conversationID string) (
 	if err != nil {
 		return view, err
 	}
-	existing, err := s.currentNoteRowIDs(ctx, conversationID)
+	existing, err := s.Store.CurrentNoteRowIDs(ctx, conversationID)
 	if err != nil {
 		return view, err
 	}
@@ -186,8 +185,8 @@ func (s *Service) WebEvidenceContext(ctx context.Context, turnID string, radius,
 	}
 	out := WebEvidenceContext{RecordingID: ev.RecordingID, Turns: []WebEvidenceTurn{}, Truncated: ev.Truncated}
 	for _, turn := range ev.Turns {
-		var ambient bool
-		if err := s.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM turn_classes WHERE turn_id=? AND class='ambient')`, turn.ID).Scan(&ambient); err != nil {
+		ambient, err := s.Store.TurnAmbient(ctx, turn.ID)
+		if err != nil {
 			return WebEvidenceContext{}, err
 		}
 		if ambient {
@@ -385,116 +384,55 @@ func (s *Service) TurnPage(ctx context.Context, conversationID, recordingID stri
 }
 
 // requireConversation maps a missing conversation row onto a typed not_found.
-// Store.Conversation returns a plain string error for it, so this existence
-// probe is the only reliable signal.
+// Store.Conversation still reports it as a plain string error, so the typed
+// existence probe remains the reliable signal.
 func (s *Service) requireConversation(ctx context.Context, conversationID string) error {
-	var one int
-	err := s.Store.DB().QueryRowContext(ctx, `SELECT 1 FROM conversations WHERE id=?`, conversationID).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return notFoundError("conversation not found: " + conversationID)
-	}
+	exists, err := s.Store.ConversationExists(ctx, conversationID)
 	if err != nil {
 		return err
+	}
+	if !exists {
+		return notFoundError("conversation not found: " + conversationID)
 	}
 	return nil
 }
 
 func (s *Service) requireRecording(ctx context.Context, conversationID, recordingID string) error {
-	var one int
-	err := s.Store.DB().QueryRowContext(ctx, `SELECT 1 FROM recordings WHERE id=? AND conversation_id=?`, recordingID, conversationID).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return notFoundError("recording not found: " + recordingID)
-	}
+	exists, err := s.Store.RecordingExists(ctx, conversationID, recordingID)
 	if err != nil {
 		return err
+	}
+	if !exists {
+		return notFoundError("recording not found: " + recordingID)
 	}
 	return nil
 }
 
-// currentNoteRowIDs collects the ids of the notes the store currently reports
-// for the conversation. The page total is not a note count: it also counts the
-// conversation row and, when turns are requested, every turn.
-func (s *Service) currentNoteRowIDs(ctx context.Context, conversationID string) (map[string]bool, error) {
-	existing := map[string]bool{}
-	offset := 0
-	for {
-		page, err := s.Store.Query(ctx, memory.Query{ConversationID: conversationID, Limit: 500, Offset: offset})
-		if err != nil {
-			return nil, err
-		}
-		for _, it := range page.Items {
-			switch it.Kind {
-			case "turn", "conversation":
-			default:
-				existing[it.ID] = true
-			}
-		}
-		if page.NextOffset == nil {
-			break
-		}
-		offset = *page.NextOffset
-	}
-	return existing, nil
-}
-
-// noteEvidence maps notes.id to its ordered evidence turn ids.
+// noteEvidence maps the current note rows' ids to their ordered evidence
+// turn ids through the store's typed read model.
 func (s *Service) noteEvidence(ctx context.Context, conversationID string) (map[string][]string, error) {
-	rows, err := s.Store.DB().QueryContext(ctx,
-		`SELECT ne.note_id, ne.turn_id FROM note_evidence ne
-		 JOIN notes n ON n.id = ne.note_id JOIN turns t ON t.id=ne.turn_id
-		 WHERE n.conversation_id=? AND `+memory.CurrentTurnPredicate("t")+`
-		 AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient')
-		 ORDER BY ne.note_id, ne.ordinal`, conversationID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string][]string{}
-	for rows.Next() {
-		var noteID, turnID string
-		if err := rows.Scan(&noteID, &turnID); err != nil {
-			return nil, err
-		}
-		out[noteID] = append(out[noteID], turnID)
-	}
-	return out, rows.Err()
+	return s.Store.CurrentNoteEvidence(ctx, conversationID)
 }
 
 func (s *Service) recordingViews(ctx context.Context, conversationID string) ([]RecordingView, error) {
-	var primary string
-	if err := s.Store.DB().QueryRowContext(ctx, `SELECT recording_id FROM conversations WHERE id=?`, conversationID).Scan(&primary); err != nil {
+	primary, err := s.Store.PrimaryRecordingID(ctx, conversationID)
+	if err != nil {
 		return nil, err
 	}
-	// The store owns a single SQLite connection, so the rows are fully read
-	// before any per-recording query runs; a nested query while iterating
-	// would deadlock on that connection.
-	rows, err := s.Store.DB().QueryContext(ctx,
-		`SELECT id, recording_started_at, absolute_time_known, source_file, source_bytes, duration_ms FROM recordings WHERE conversation_id=? ORDER BY id`, conversationID)
+	rows, err := s.Store.RecordingRows(ctx, conversationID)
 	if err != nil {
 		return nil, err
 	}
 	out := []RecordingView{}
-	for rows.Next() {
-		var rec RecordingView
-		var started sql.NullString
-		if err := rows.Scan(&rec.RecordingID, &started, &rec.AbsoluteTimeKnown, &rec.SourceFile, &rec.SourceBytes, &rec.DurationMS); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		parsed, err := memory.ParseStartedAt(started.String)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rec.StartedAt = parsed
-		out = append(out, rec)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
+	for _, row := range rows {
+		out = append(out, RecordingView{
+			RecordingID:       row.RecordingID,
+			StartedAt:         row.StartedAt,
+			AbsoluteTimeKnown: row.AbsoluteTimeKnown,
+			SourceFile:        row.SourceFile,
+			SourceBytes:       row.SourceBytes,
+			DurationMS:        row.DurationMS,
+		})
 	}
 	for i := range out {
 		src, err := s.newAudioSource(ctx, conversationID, out[i].RecordingID)

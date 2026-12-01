@@ -10,6 +10,7 @@ import { ERROR_STATUS } from "../src/errors";
 import chunkMetaOkVec from "../../../contracts/ingest-v1/vectors/chunk_meta_ok.json";
 import cursorExpiredVec from "../../../contracts/ingest-v1/vectors/cursor_expired.json";
 import errorCodesVec from "../../../contracts/ingest-v1/vectors/error_codes.json";
+import finishBadOffset from "../../../contracts/ingest-v1/vectors/finish_bad_last_offset.json";
 import finishGapVec from "../../../contracts/ingest-v1/vectors/finish_gap.json";
 import finishOkVec from "../../../contracts/ingest-v1/vectors/finish_ok.json";
 import pcm440Vec from "../../../contracts/ingest-v1/vectors/pcm_1s_440hz.json";
@@ -164,6 +165,31 @@ describe("request vectors replayed against the worker", () => {
 
     const detail = await jsonObjectOf(await getRecording(dev.token, recordingId));
     expect(detail.state).toBe("recording");
+  });
+
+  it("replays the finish_bad_last_offset vector without completing the recording", async () => {
+    const dev = await pairDevice();
+    const recordingId = crypto.randomUUID();
+    expect((await createRecording(dev, recordingId)).status).toBe(201);
+    expect(finishBadOffset.body_ref).toBe("pcm_1s_440hz");
+    for (const chunk of finishBadOffset.setup_chunks) {
+      const result = await putChunk(dev, recordingId, chunk.seq, PCM440, pcm440Vec.content_sha256, {
+        sampleOffset: chunk.sample_offset, sampleCount: chunk.sample_count,
+      });
+      expect(result.status).toBe(200);
+    }
+    const path = finishBadOffset.path.replace(VECTOR_RECORDING, recordingId);
+    const res = await SELF.fetch(`${BASE}${path}`, {
+      method: finishBadOffset.method,
+      headers: { ...finishBadOffset.headers, Authorization: `Bearer ${dev.token}`, "content-type": "application/json" },
+      body: JSON.stringify(finishBadOffset.json_body),
+    });
+    expect(res.status).toBe(finishBadOffset.expected_status);
+    const err = await errorOf(res);
+    expect(err.code).toBe(finishBadOffset.expected_error);
+    expect(err.details).toMatchObject(finishBadOffset.expected_details);
+    expect(await jsonObjectOf(await getRecording(dev.token, recordingId))).toMatchObject({ state: "recording" });
+    expect(await eventCount(recordingId, "recording.finished")).toBe(0);
   });
 
   it("pins the frozen status/error pairs from the remaining vectors", () => {

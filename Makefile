@@ -1,4 +1,4 @@
-.PHONY: build test demo e2e-cloud web web-demo spec-validate python-test ci
+.PHONY: build test demo e2e-cloud web web-demo web-contract-check spec-validate python-test ci
 
 build:
 	go build -o bin/recording-mcp ./cmd/server
@@ -43,10 +43,13 @@ spec-validate:
 	npx openspec validate --all
 	python3 scripts/check_spec_test_map.py
 
+web-contract-check:
+	go run ./cmd/web-contract --check
+
 python-test:
 	python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
-ci: spec-validate python-test
+ci: spec-validate python-test web-contract-check
 	go vet ./...
 	go test -race -count=1 ./...
 	make build

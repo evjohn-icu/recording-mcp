@@ -29,6 +29,25 @@ const (
 	speakerActionRevoke  = "revoke"
 )
 
+// SpeakerEvidenceConflictError means the evidence a speaker write relies on is
+// not anchored in the recording's active transcript revision: a proposal
+// without evidence turns, a proposal citing a turn from another recording or a
+// superseded revision, or a review of a binding whose stored evidence was
+// superseded. TurnID is the first offending turn and is empty when no evidence
+// was given at all. The app layer maps it onto the transport-neutral
+// transcript_revision_conflict error, so every write entrypoint (MCP and HTTP)
+// reports the same rule from the same transaction.
+type SpeakerEvidenceConflictError struct {
+	TurnID string
+}
+
+func (e *SpeakerEvidenceConflictError) Error() string {
+	if e.TurnID == "" {
+		return "memory: speaker binding proposal requires at least one evidence turn"
+	}
+	return fmt.Sprintf("memory: speaker evidence turn %q is not in the active transcript revision", e.TurnID)
+}
+
 // SpeakerBinding is one reviewed identity for a speaker label inside a
 // recording. SpeakerScopedID is the diarization label as it appears in the
 // transcript, and it is only meaningful together with RecordingID: the same
@@ -205,6 +224,44 @@ func insertSpeakerBindingEvent(ctx context.Context, tx *sql.Tx, bindingID, actio
 	return nil
 }
 
+// speakerEvidenceTurnActive reports whether turnID cites exactly one turn of
+// recordingID that carries the speaker label (directly on the turn or through
+// the recording's current diarization run) and is attached to an active source
+// attachment with the given transcript revision.
+func speakerEvidenceTurnActive(ctx context.Context, q queryer, recordingID, speakerScopedID, transcriptRevision, turnID string) (bool, error) {
+	var count int
+	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM turns t
+		JOIN attachment_turns at ON at.turn_id=t.id
+		JOIN source_attachments a ON a.id=at.attachment_id
+		WHERE t.id=? AND t.recording_id=? AND `+currentSpeakerMatch("t", "?")+` AND a.active=1 AND a.transcript_revision=?`,
+		turnID, recordingID, speakerScopedID, speakerScopedID, transcriptRevision).Scan(&count)
+	if err != nil {
+		return false, fmt.Errorf("memory: speaker evidence %q: %w", turnID, err)
+	}
+	return count == 1, nil
+}
+
+// requireSpeakerEvidence enforces the one evidence rule every speaker write
+// entrypoint shares: the cited turns must be non-empty and each turn must be
+// part of the recording's active transcript revision under the label. The
+// store runs it inside its own transaction, so a proposal or review cannot
+// commit evidence that a concurrent revision replacement just invalidated.
+func requireSpeakerEvidence(ctx context.Context, q queryer, recordingID, speakerScopedID, transcriptRevision string, evidenceTurnIDs []string) error {
+	if len(evidenceTurnIDs) == 0 {
+		return &SpeakerEvidenceConflictError{}
+	}
+	for _, turnID := range evidenceTurnIDs {
+		ok, err := speakerEvidenceTurnActive(ctx, q, recordingID, speakerScopedID, transcriptRevision, turnID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return &SpeakerEvidenceConflictError{TurnID: turnID}
+		}
+	}
+	return nil
+}
+
 // ProposeSpeakerBinding records a proposal that the speaker label
 // speakerScopedID in recordingID denotes a person in transcript revision
 // transcriptRevision, backed by evidenceTurnIDs. Bindings are revision-scoped:
@@ -221,9 +278,16 @@ func insertSpeakerBindingEvent(ctx context.Context, tx *sql.Tx, bindingID, actio
 //     and a rejection never blocks future claims while keeping its own verdict.
 //
 // The binding and its "propose" event are written in one transaction.
+//
+// The proposal must cite at least one evidence turn from the recording's
+// active transcript revision under the label; unknown turns, turns of another
+// recording and turns of a superseded revision are refused. The check runs in
+// the same transaction that writes the binding, so a proposal racing a
+// revision replacement or diarization rerun fails instead of anchoring stale
+// evidence. SpeakerEvidenceConflictError signals the refusal.
 func (s *Store) ProposeSpeakerBinding(ctx context.Context, recordingID, speakerScopedID, transcriptRevision string, evidenceTurnIDs []string, model string) (SpeakerBinding, error) {
-	if !validID(recordingID) || !validID(speakerScopedID) {
-		return SpeakerBinding{}, fmt.Errorf("memory: propose speaker binding: recording id and speaker scoped id are required")
+	if !validID(recordingID) || !validID(speakerScopedID) || !validID(transcriptRevision) {
+		return SpeakerBinding{}, fmt.Errorf("memory: propose speaker binding: recording id, speaker scoped id and transcript revision are required")
 	}
 	evidence := evidenceTurnIDs
 	if evidence == nil {
@@ -236,6 +300,18 @@ func (s *Store) ProposeSpeakerBinding(ctx context.Context, recordingID, speakerS
 		return SpeakerBinding{}, fmt.Errorf("memory: propose speaker binding: begin: %w", err)
 	}
 	defer tx.Rollback()
+
+	// A diarization label only stays bindable while its run is the recording's
+	// current projection: a proposal racing a rerun must fail instead of
+	// creating a draft for a label that no longer appears in any read.
+	if current, err := diarLabelCurrent(ctx, tx, recordingID, speakerScopedID); err != nil {
+		return SpeakerBinding{}, err
+	} else if !current {
+		return SpeakerBinding{}, fmt.Errorf("memory: propose speaker binding: label %q belongs to a superseded diarization run", speakerScopedID)
+	}
+	if err := requireSpeakerEvidence(ctx, tx, recordingID, speakerScopedID, transcriptRevision, evidence); err != nil {
+		return SpeakerBinding{}, fmt.Errorf("memory: propose speaker binding: %w", err)
+	}
 
 	latest, err := latestSpeakerBinding(ctx, tx, recordingID, speakerScopedID)
 	switch {
@@ -290,6 +366,12 @@ func (s *Store) ProposeSpeakerBinding(ctx context.Context, recordingID, speakerS
 // changed by review. Confirming an already-confirmed binding with the same
 // person is a no-op; any other source status is rejected. The update and its
 // "confirm" event are written in one transaction.
+//
+// The binding's stored evidence must still be part of its transcript revision
+// in the recording's active attachments: confirming (or replaying a
+// confirmation) after the evidence was superseded fails inside the same
+// transaction instead of resolving a stale identity. A legacy row without
+// revision-scoped evidence is refused as well.
 func (s *Store) ConfirmSpeakerBinding(ctx context.Context, bindingID, personID, reviewer string) (SpeakerBinding, error) {
 	if !validID(bindingID) || !validID(personID) {
 		return SpeakerBinding{}, fmt.Errorf("memory: confirm speaker binding: binding id and person id are required")
@@ -306,6 +388,20 @@ func (s *Store) ConfirmSpeakerBinding(ctx context.Context, bindingID, personID, 
 	}
 	if err != nil {
 		return SpeakerBinding{}, fmt.Errorf("memory: confirm speaker binding: read: %w", err)
+	}
+	// A confirmation racing a rerun is rejected: once the new generation is
+	// enqueued, the binding's diarization label no longer belongs to the
+	// recording's current projection and can never resolve.
+	if current, err := diarLabelCurrent(ctx, tx, cur.RecordingID, cur.SpeakerScopedID); err != nil {
+		return SpeakerBinding{}, err
+	} else if !current {
+		return SpeakerBinding{}, fmt.Errorf("memory: confirm speaker binding %q: label %q belongs to a superseded diarization run", bindingID, cur.SpeakerScopedID)
+	}
+	// The evidence the proposal was built on must still be current: review
+	// runs the same check as propose, in the same transaction, so a stale
+	// identity can never be resolved by a late confirmation.
+	if err := requireSpeakerEvidence(ctx, tx, cur.RecordingID, cur.SpeakerScopedID, cur.TranscriptRevision, cur.EvidenceTurnIDs); err != nil {
+		return SpeakerBinding{}, fmt.Errorf("memory: confirm speaker binding %q: %w", bindingID, err)
 	}
 	switch cur.Status {
 	case speakerBindingConfirmed:
@@ -340,7 +436,7 @@ func (s *Store) ConfirmSpeakerBinding(ctx context.Context, bindingID, personID, 
 // binding. The row moves to "rejected" and stops contributing to
 // SpeakerProjection; rejecting an already-rejected binding is a no-op. The
 // update and its "reject" event (carrying the reviewer's note) are written in
-// one transaction.
+// one transaction, which also refuses bindings whose evidence was superseded.
 func (s *Store) RejectSpeakerBinding(ctx context.Context, bindingID, reviewer, note string) (SpeakerBinding, error) {
 	return s.reviewSpeakerBinding(ctx, bindingID, reviewer, note, speakerActionReject)
 }
@@ -349,13 +445,18 @@ func (s *Store) RejectSpeakerBinding(ctx context.Context, bindingID, reviewer, n
 // to "revoked" and immediately disappears from SpeakerProjection, so a
 // corrected identity stops resolving without deleting the audit trail.
 // Revoking an already-revoked binding is a no-op. The update and its "revoke"
-// event (carrying the reviewer's note) are written in one transaction.
+// event (carrying the reviewer's note) are written in one transaction, which
+// also refuses bindings whose evidence was superseded.
 func (s *Store) RevokeSpeakerBinding(ctx context.Context, bindingID, reviewer, note string) (SpeakerBinding, error) {
 	return s.reviewSpeakerBinding(ctx, bindingID, reviewer, note, speakerActionRevoke)
 }
 
 // reviewSpeakerBinding implements the reject and revoke transitions, which
-// differ only in their allowed source status and target status.
+// differ only in their allowed source status and target status. Like confirm,
+// the transition verifies inside its transaction that the binding's evidence
+// is still part of the recording's active transcript revision, so a
+// superseded binding cannot be reviewed again — including replays of an
+// already-recorded verdict.
 func (s *Store) reviewSpeakerBinding(ctx context.Context, bindingID, reviewer, note, action string) (SpeakerBinding, error) {
 	if !validID(bindingID) {
 		return SpeakerBinding{}, fmt.Errorf("memory: %s speaker binding: binding id is required", action)
@@ -376,6 +477,12 @@ func (s *Store) reviewSpeakerBinding(ctx context.Context, bindingID, reviewer, n
 	}
 	if err != nil {
 		return SpeakerBinding{}, fmt.Errorf("memory: %s speaker binding: read: %w", action, err)
+	}
+	// Reviewing a binding whose evidence was superseded — or that never had
+	// revision-scoped evidence — is refused before the status machine, so even
+	// an idempotent replay cannot touch a stale row.
+	if err := requireSpeakerEvidence(ctx, tx, cur.RecordingID, cur.SpeakerScopedID, cur.TranscriptRevision, cur.EvidenceTurnIDs); err != nil {
+		return SpeakerBinding{}, fmt.Errorf("memory: %s speaker binding %q: %w", action, bindingID, err)
 	}
 	// Both a rejection and a revocation may start from a confirmed binding; a
 	// revocation requires one, because only an accepted identity can be

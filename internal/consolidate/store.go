@@ -12,6 +12,7 @@ import (
 
 	"recordingmcp/internal/contextbrief"
 	"recordingmcp/internal/memory"
+	"recordingmcp/internal/retention"
 )
 
 var ErrVersionConflict = errors.New("consolidation version conflict")
@@ -40,7 +41,12 @@ type View struct {
 	Result       *Result              `json:"result,omitempty"`
 	Model        string               `json:"model,omitempty"`
 }
-type queryer interface{ contextbrief.Queryer }
+
+// queryer is the read surface the registration helpers need; every caller
+// passes a *sql.Tx or *sql.DB, so no contextbrief dependency is required here.
+type queryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
 
 const registrationColumns = `id,request_json,version,auto_maintain,result_snapshot_id,result_json,result_fingerprint,model,last_enqueued_fingerprint,last_job_id`
 
@@ -99,7 +105,7 @@ func Delete(ctx context.Context, db *sql.DB, id string, expectedVersion int64) e
 	if r.Version != expectedVersion {
 		return ErrVersionConflict
 	}
-	jobIDs, err := consolidationJobIDs(ctx, tx, id)
+	jobIDs, err := retention.ConsolidationJobIDsTx(ctx, tx, id)
 	if err != nil {
 		return err
 	}

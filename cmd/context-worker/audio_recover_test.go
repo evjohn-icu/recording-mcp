@@ -11,6 +11,7 @@ import (
 	"recordingmcp/internal/ingest"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
+	"recordingmcp/internal/workerstatus"
 )
 
 // The recover/lease-safety tests pin the plan-4.2.5 rules for audio stage
@@ -93,7 +94,7 @@ func (f *recoverFixture) enqueueASR(generation string, deps []string) string {
 
 func (f *recoverFixture) heartbeat(workerID string, stages []string, now time.Time) {
 	f.t.Helper()
-	if err := process.WriteHeartbeat(context.Background(), f.db, process.Heartbeat{WorkerID: workerID, Stages: stages}, now); err != nil {
+	if err := workerstatus.WriteHeartbeat(context.Background(), f.db, workerstatus.Heartbeat{WorkerID: workerID, Stages: stages}, now); err != nil {
 		f.t.Fatalf("heartbeat %s: %v", workerID, err)
 	}
 }
@@ -127,7 +128,7 @@ func (f *recoverFixture) runningAttempts(jobID string) int {
 
 func writeTestHeartbeat(t *testing.T, db *sql.DB, workerID string, stages []string, now time.Time) {
 	t.Helper()
-	if err := process.WriteHeartbeat(context.Background(), db, process.Heartbeat{WorkerID: workerID, Stages: stages}, now); err != nil {
+	if err := workerstatus.WriteHeartbeat(context.Background(), db, workerstatus.Heartbeat{WorkerID: workerID, Stages: stages}, now); err != nil {
 		t.Fatalf("heartbeat %s: %v", workerID, err)
 	}
 }

@@ -946,6 +946,25 @@ func TestSpeakerBindingToolsOverMCP(t *testing.T) {
 		VALUES('rec:spk','conv:spk','file','sha',1000,NULL,0)`); err != nil {
 		t.Fatal(err)
 	}
+	// Evidence turns the proposals cite: two turns for speaker_0 and one for
+	// speaker_1, all part of the recording's active rev-1 attachment.
+	if _, err := store.DB().Exec(`INSERT INTO source_attachments(id, conversation_id, recording_id, segment_index, segment_id, transcript_revision, source_json, result_json, content_sha256, active)
+		VALUES('att:spk','conv:spk','rec:spk',0,'seg-a','rev-1','{}','{}','sha',1)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, turn := range []struct{ id, label, original string }{
+		{"turn-1", "speaker_0", "seg-a/rev-1/t-1"},
+		{"turn-2", "speaker_0", "seg-a/rev-1/t-2"},
+		{"turn-3", "speaker_1", "seg-a/rev-1/t-3"},
+	} {
+		if _, err := store.DB().Exec(`INSERT INTO turns(id,conversation_id,recording_id,segment_index,global_start_ms,global_end_ms,speaker_scoped_id,speaker_entity_id,content,source_sha256,transcript_version,original_turn_id,turn_json)
+			VALUES(?, 'conv:spk', 'rec:spk', 0, 1000, 2000, ?, NULL, '原话内容', 'sha', 'v1', ?, '{}')`, turn.id, turn.label, turn.original); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().Exec(`INSERT INTO attachment_turns(attachment_id, turn_id) VALUES('att:spk', ?)`, turn.id); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	st, ct := mcp.NewInMemoryTransports()
 	ss, err := newServer(store, app.New(store, nil, nil, ""), nil, false).Connect(ctx, st, nil)
@@ -1049,9 +1068,10 @@ func TestSpeakerBindingToolsOverMCP(t *testing.T) {
 	var second memory.SpeakerBinding
 	decode(t, call(t, "propose_speaker_binding", map[string]any{
 		"recording_id": "rec:spk", "speaker_scoped_id": "speaker_1", "transcript_revision": "rev-1",
+		"evidence_turn_ids": []string{"turn-3"},
 	}), &second)
-	if len(second.EvidenceTurnIDs) != 0 {
-		t.Fatalf("omitted evidence = %+v, want empty", second.EvidenceTurnIDs)
+	if len(second.EvidenceTurnIDs) != 1 || second.EvidenceTurnIDs[0] != "turn-3" {
+		t.Fatalf("proposal evidence = %+v, want [turn-3]", second.EvidenceTurnIDs)
 	}
 	var rejected memory.SpeakerBinding
 	decode(t, call(t, "review_speaker_binding", map[string]any{
@@ -1093,6 +1113,9 @@ func TestSpeakerBindingToolsOverMCP(t *testing.T) {
 		{"propose_speaker_binding", map[string]any{"speaker_scoped_id": "speaker_0", "transcript_revision": "rev-1"}},
 		{"propose_speaker_binding", map[string]any{"recording_id": "rec:spk", "transcript_revision": "rev-1"}},
 		{"propose_speaker_binding", map[string]any{"recording_id": "rec:spk", "speaker_scoped_id": "speaker_0"}},
+		// Complete required fields but no cited evidence: proposals must carry
+		// revision-scoped evidence, otherwise nothing anchors the claim.
+		{"propose_speaker_binding", map[string]any{"recording_id": "rec:spk", "speaker_scoped_id": "speaker_0", "transcript_revision": "rev-1"}},
 		{"get_speaker_projection", map[string]any{"transcript_revision": "rev-1"}},
 		{"get_speaker_projection", map[string]any{"recording_id": "rec:spk"}},
 		{"list_speaker_bindings", map[string]any{}},
@@ -1100,5 +1123,226 @@ func TestSpeakerBindingToolsOverMCP(t *testing.T) {
 		if res := call(t, bad.name, bad.args); !res.IsError {
 			t.Fatalf("%s accepted invalid input %v", bad.name, bad.args)
 		}
+	}
+}
+
+// TestSpeakerBindingEvidenceRulesOverMCP proves over the real MCP surface that
+// propose_speaker_binding and review_speaker_binding enforce the same evidence
+// rules the HTTP service already applies: a proposal needs non-empty evidence
+// from the recording's active transcript revision, evidence from another
+// recording or a superseded revision is refused, a binding whose evidence was
+// superseded can no longer be reviewed, and legal evidence keeps the whole
+// propose/confirm flow working. Failed proposals must not write rows.
+func TestSpeakerBindingEvidenceRulesOverMCP(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store, err := memory.Open(filepath.Join(t.TempDir(), "speaker-evidence.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	seed := []string{
+		`INSERT INTO conversations(id,title,summary,annotation_version,annotation_basis,recording_id,source_sha256,transcript_version,duration_ms,transcript_json,annotations_json) VALUES('conv:ev-a','A','','v1','','rec:ev-a','sha','v1',1000,'{}','{}')`,
+		`INSERT INTO conversations(id,title,summary,annotation_version,annotation_basis,recording_id,source_sha256,transcript_version,duration_ms,transcript_json,annotations_json) VALUES('conv:ev-b','B','','v1','','rec:ev-b','sha','v1',1000,'{}','{}')`,
+		`INSERT INTO recordings(id,conversation_id,source_file,source_sha256,duration_ms,recording_started_at,absolute_time_known) VALUES('rec:ev-a','conv:ev-a','file','sha',1000,NULL,0)`,
+		`INSERT INTO recordings(id,conversation_id,source_file,source_sha256,duration_ms,recording_started_at,absolute_time_known) VALUES('rec:ev-b','conv:ev-b','file','sha',1000,NULL,0)`,
+		// rec:ev-a: active rev-1 attachment plus a superseded rev-0 one.
+		`INSERT INTO source_attachments(id, conversation_id, recording_id, segment_index, segment_id, transcript_revision, source_json, result_json, content_sha256, active) VALUES('att:ev-a1','conv:ev-a','rec:ev-a',0,'seg-a','rev-1','{}','{}','sha',1)`,
+		`INSERT INTO source_attachments(id, conversation_id, recording_id, segment_index, segment_id, transcript_revision, source_json, result_json, content_sha256, active) VALUES('att:ev-a0','conv:ev-a','rec:ev-a',1,'seg-old','rev-0','{}','{}','sha',0)`,
+		`INSERT INTO turns(id,conversation_id,recording_id,segment_index,global_start_ms,global_end_ms,speaker_scoped_id,speaker_entity_id,content,source_sha256,transcript_version,original_turn_id,turn_json) VALUES('turn-a1','conv:ev-a','rec:ev-a',0,1000,2000,'speaker_0',NULL,'第一条原话','sha','v1','seg-a/rev-1/t-1','{}')`,
+		`INSERT INTO turns(id,conversation_id,recording_id,segment_index,global_start_ms,global_end_ms,speaker_scoped_id,speaker_entity_id,content,source_sha256,transcript_version,original_turn_id,turn_json) VALUES('turn-a2','conv:ev-a','rec:ev-a',0,2000,3000,'speaker_0',NULL,'第二条原话','sha','v1','seg-a/rev-1/t-2','{}')`,
+		`INSERT INTO turns(id,conversation_id,recording_id,segment_index,global_start_ms,global_end_ms,speaker_scoped_id,speaker_entity_id,content,source_sha256,transcript_version,original_turn_id,turn_json) VALUES('turn-a3','conv:ev-a','rec:ev-a',0,3000,4000,'speaker_1',NULL,'第三条原话','sha','v1','seg-a/rev-1/t-3','{}')`,
+		`INSERT INTO turns(id,conversation_id,recording_id,segment_index,global_start_ms,global_end_ms,speaker_scoped_id,speaker_entity_id,content,source_sha256,transcript_version,original_turn_id,turn_json) VALUES('turn-old','conv:ev-a','rec:ev-a',1,4000,5000,'speaker_1',NULL,'旧修订原话','sha','v1','seg-old/rev-0/t-1','{}')`,
+		`INSERT INTO attachment_turns(attachment_id, turn_id) VALUES('att:ev-a1','turn-a1')`,
+		`INSERT INTO attachment_turns(attachment_id, turn_id) VALUES('att:ev-a1','turn-a2')`,
+		`INSERT INTO attachment_turns(attachment_id, turn_id) VALUES('att:ev-a1','turn-a3')`,
+		`INSERT INTO attachment_turns(attachment_id, turn_id) VALUES('att:ev-a0','turn-old')`,
+		// rec:ev-b: its own active revision with a differently labeled turn.
+		`INSERT INTO source_attachments(id, conversation_id, recording_id, segment_index, segment_id, transcript_revision, source_json, result_json, content_sha256, active) VALUES('att:ev-b1','conv:ev-b','rec:ev-b',0,'seg-b','rev-1','{}','{}','sha',1)`,
+		`INSERT INTO turns(id,conversation_id,recording_id,segment_index,global_start_ms,global_end_ms,speaker_scoped_id,speaker_entity_id,content,source_sha256,transcript_version,original_turn_id,turn_json) VALUES('turn-b1','conv:ev-b','rec:ev-b',0,1000,2000,'speaker_0',NULL,'另一录音原话','sha','v1','seg-b/rev-1/t-1','{}')`,
+		`INSERT INTO attachment_turns(attachment_id, turn_id) VALUES('att:ev-b1','turn-b1')`,
+	}
+	for _, stmt := range seed {
+		if _, err := store.DB().Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st, ct := mcp.NewInMemoryTransports()
+	ss, err := newServer(store, app.New(store, nil, nil, ""), nil, false).Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	call := func(t *testing.T, name string, args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	decode := func(t *testing.T, res *mcp.CallToolResult, out any) {
+		t.Helper()
+		if res.IsError {
+			t.Fatalf("tool rejected valid input: %+v", res.Content)
+		}
+		b, err := json.Marshal(res.StructuredContent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(b, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bindingCount := func(t *testing.T, recordingID string) int {
+		t.Helper()
+		var list SpeakerBindingList
+		decode(t, call(t, "list_speaker_bindings", map[string]any{"recording_id": recordingID}), &list)
+		return len(list.Bindings)
+	}
+
+	// No evidence: a proposal that cites no turns is refused and writes nothing.
+	if res := call(t, "propose_speaker_binding", map[string]any{
+		"recording_id": "rec:ev-a", "speaker_scoped_id": "speaker_0", "transcript_revision": "rev-1",
+	}); !res.IsError {
+		t.Fatal("propose_speaker_binding accepted a proposal without evidence")
+	}
+	// Cross-recording evidence: the turn exists, but in another recording.
+	if res := call(t, "propose_speaker_binding", map[string]any{
+		"recording_id": "rec:ev-a", "speaker_scoped_id": "speaker_0", "transcript_revision": "rev-1",
+		"evidence_turn_ids": []string{"turn-b1"},
+	}); !res.IsError {
+		t.Fatal("propose_speaker_binding accepted evidence from another recording")
+	}
+	// Superseded evidence: the cited turn only belongs to an inactive revision.
+	if res := call(t, "propose_speaker_binding", map[string]any{
+		"recording_id": "rec:ev-a", "speaker_scoped_id": "speaker_1", "transcript_revision": "rev-1",
+		"evidence_turn_ids": []string{"turn-old"},
+	}); !res.IsError {
+		t.Fatal("propose_speaker_binding accepted superseded-revision evidence")
+	}
+	// Evidence cited for the wrong label does not anchor the claim either.
+	if res := call(t, "propose_speaker_binding", map[string]any{
+		"recording_id": "rec:ev-a", "speaker_scoped_id": "speaker_1", "transcript_revision": "rev-1",
+		"evidence_turn_ids": []string{"turn-a1"},
+	}); !res.IsError {
+		t.Fatal("propose_speaker_binding accepted another label's evidence")
+	}
+	if got := bindingCount(t, "rec:ev-a"); got != 0 {
+		t.Fatalf("rejected proposals wrote %d rows, want 0", got)
+	}
+
+	// Legal evidence: the happy path still works end to end.
+	var proposed memory.SpeakerBinding
+	decode(t, call(t, "propose_speaker_binding", map[string]any{
+		"recording_id": "rec:ev-a", "speaker_scoped_id": "speaker_0", "transcript_revision": "rev-1",
+		"evidence_turn_ids": []string{"turn-a1", "turn-a2"},
+	}), &proposed)
+	if proposed.Status != "proposed" || proposed.TranscriptRevision != "rev-1" || len(proposed.EvidenceTurnIDs) != 2 {
+		t.Fatalf("proposal = %+v", proposed)
+	}
+	var confirmed memory.SpeakerBinding
+	decode(t, call(t, "review_speaker_binding", map[string]any{
+		"binding_id": proposed.ID, "action": "confirm", "person_id": "person:alice", "reviewer": "reviewer-a",
+	}), &confirmed)
+	if confirmed.Status != "confirmed" || confirmed.PersonID != "person:alice" {
+		t.Fatalf("confirmation = %+v", confirmed)
+	}
+	// A second label is proposed and rejected with its own valid evidence.
+	var second memory.SpeakerBinding
+	decode(t, call(t, "propose_speaker_binding", map[string]any{
+		"recording_id": "rec:ev-a", "speaker_scoped_id": "speaker_1", "transcript_revision": "rev-1",
+		"evidence_turn_ids": []string{"turn-a3"},
+	}), &second)
+	var rejected memory.SpeakerBinding
+	decode(t, call(t, "review_speaker_binding", map[string]any{
+		"binding_id": second.ID, "action": "reject", "reviewer": "reviewer-b", "note": "wrong speaker",
+	}), &rejected)
+	if rejected.Status != "rejected" {
+		t.Fatalf("rejection = %+v", rejected)
+	}
+	var projection SpeakerProjectionResult
+	decode(t, call(t, "get_speaker_projection", map[string]any{"recording_id": "rec:ev-a", "transcript_revision": "rev-1"}), &projection)
+	if len(projection.Projection) != 1 || projection.Projection["speaker_0"] != "person:alice" {
+		t.Fatalf("rev-1 projection = %+v", projection.Projection)
+	}
+
+	// Supersede rev-1 with a corrected rev-2 attachment carrying fresh turns:
+	// the stored bindings now cite stale evidence, so every review action on
+	// them is refused and stale evidence can no longer be proposed either.
+	supersede := []string{
+		`UPDATE source_attachments SET active=0 WHERE id='att:ev-a1'`,
+		`INSERT INTO source_attachments(id, conversation_id, recording_id, segment_index, segment_id, transcript_revision, source_json, result_json, content_sha256, active) VALUES('att:ev-a2','conv:ev-a','rec:ev-a',0,'seg-a','rev-2','{}','{}','sha2',1)`,
+		`INSERT INTO turns(id,conversation_id,recording_id,segment_index,global_start_ms,global_end_ms,speaker_scoped_id,speaker_entity_id,content,source_sha256,transcript_version,original_turn_id,turn_json) VALUES('turn-a1r2','conv:ev-a','rec:ev-a',0,1000,2000,'speaker_0',NULL,'修订后第一条','sha','v2','seg-a/rev-2/t-1','{}')`,
+		`INSERT INTO turns(id,conversation_id,recording_id,segment_index,global_start_ms,global_end_ms,speaker_scoped_id,speaker_entity_id,content,source_sha256,transcript_version,original_turn_id,turn_json) VALUES('turn-a2r2','conv:ev-a','rec:ev-a',0,2000,3000,'speaker_0',NULL,'修订后第二条','sha','v2','seg-a/rev-2/t-2','{}')`,
+		`INSERT INTO turns(id,conversation_id,recording_id,segment_index,global_start_ms,global_end_ms,speaker_scoped_id,speaker_entity_id,content,source_sha256,transcript_version,original_turn_id,turn_json) VALUES('turn-a3r2','conv:ev-a','rec:ev-a',0,3000,4000,'speaker_1',NULL,'修订后第三条','sha','v2','seg-a/rev-2/t-3','{}')`,
+		`INSERT INTO attachment_turns(attachment_id, turn_id) VALUES('att:ev-a2','turn-a1r2')`,
+		`INSERT INTO attachment_turns(attachment_id, turn_id) VALUES('att:ev-a2','turn-a2r2')`,
+		`INSERT INTO attachment_turns(attachment_id, turn_id) VALUES('att:ev-a2','turn-a3r2')`,
+	}
+	for _, stmt := range supersede {
+		if _, err := store.DB().Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bad := range []struct{ desc, action string }{
+		{"confirm replay", "confirm"},
+		{"revoke", "revoke"},
+	} {
+		args := map[string]any{"binding_id": confirmed.ID, "action": bad.action, "reviewer": "reviewer-a"}
+		if bad.action == "confirm" {
+			args["person_id"] = "person:alice"
+		}
+		if res := call(t, "review_speaker_binding", args); !res.IsError {
+			t.Fatalf("review_speaker_binding accepted a stale binding for %s", bad.desc)
+		}
+	}
+	if res := call(t, "review_speaker_binding", map[string]any{
+		"binding_id": second.ID, "action": "reject", "reviewer": "reviewer-b",
+	}); !res.IsError {
+		t.Fatal("review_speaker_binding accepted a stale binding for reject replay")
+	}
+	if res := call(t, "propose_speaker_binding", map[string]any{
+		"recording_id": "rec:ev-a", "speaker_scoped_id": "speaker_0", "transcript_revision": "rev-2",
+		"evidence_turn_ids": []string{"turn-a1"},
+	}); !res.IsError {
+		t.Fatal("propose_speaker_binding accepted superseded-revision evidence after the rerun")
+	}
+	if got := bindingCount(t, "rec:ev-a"); got != 2 {
+		t.Fatalf("bindings after stale reviews = %d, want the 2 legal rows", got)
+	}
+
+	// Fresh-revision evidence re-enables the flow: the stale confirmed row is
+	// immutable history, so the new claim is the next versioned row for rev-2
+	// and confirms cleanly.
+	var refreshed memory.SpeakerBinding
+	decode(t, call(t, "propose_speaker_binding", map[string]any{
+		"recording_id": "rec:ev-a", "speaker_scoped_id": "speaker_0", "transcript_revision": "rev-2",
+		"evidence_turn_ids": []string{"turn-a1r2", "turn-a2r2"},
+	}), &refreshed)
+	if refreshed.ID == proposed.ID || refreshed.Version != proposed.Version+1 || refreshed.TranscriptRevision != "rev-2" || refreshed.Status != "proposed" {
+		t.Fatalf("re-proposal = %+v, want a new versioned claim for rev-2 after version %d", refreshed, proposed.Version)
+	}
+	var reconfirmed memory.SpeakerBinding
+	decode(t, call(t, "review_speaker_binding", map[string]any{
+		"binding_id": refreshed.ID, "action": "confirm", "person_id": "person:alice", "reviewer": "reviewer-a",
+	}), &reconfirmed)
+	if reconfirmed.Status != "confirmed" {
+		t.Fatalf("re-confirmation = %+v", reconfirmed)
+	}
+	decode(t, call(t, "get_speaker_projection", map[string]any{"recording_id": "rec:ev-a", "transcript_revision": "rev-2"}), &projection)
+	if len(projection.Projection) != 1 || projection.Projection["speaker_0"] != "person:alice" {
+		t.Fatalf("rev-2 projection = %+v", projection.Projection)
+	}
+	// The other recording is unaffected by all of this.
+	if got := bindingCount(t, "rec:ev-b"); got != 0 {
+		t.Fatalf("rec:ev-b bindings = %d, want 0", got)
 	}
 }

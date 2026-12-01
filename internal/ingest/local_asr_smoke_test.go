@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/asrprovider"
 )
 
 // TestLocalASREndToEndSmoke proves the real float16 runner feeds the normal
@@ -32,7 +32,7 @@ func TestLocalASREndToEndSmoke(t *testing.T) {
 			model = "Edge0/ARK-ASR-0.6B"
 		}
 	}
-	transcriber := &cloudsync.LocalTranscriber{
+	transcriber := &asrprovider.LocalTranscriber{
 		Python:  envOr("LOCAL_ASR_PYTHON", filepath.Join("..", "..", ".venv-asr", "bin", "python")),
 		Script:  envOr("LOCAL_ASR_SCRIPT", filepath.Join("..", "..", "scripts", "local-asr.py")),
 		Backend: backend, Model: model, Dtype: "float16",
@@ -54,7 +54,7 @@ func TestLocalASREndToEndSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.runIngest(env.job(res.JobID))
-	if err := env.runASR(env.job(env.asrJobID(res.ConversationID))); err != nil {
+	if err := env.runASR(claimStage(t, env.store.DB(), "asr", env.asrJobID(res.ConversationID))); err != nil {
 		t.Fatalf("asr job: %v", err)
 	}
 	var text string

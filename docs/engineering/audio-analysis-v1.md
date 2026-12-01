@@ -90,3 +90,22 @@ CLI 的 `request-id` 即 generation，重跑或模型升级必须使用新 gener
 - `succeeded` 且 events 为空是合法结果（真实无检出）。
 - 读投影只暴露 run 状态/event 元数据，不暴露向量；`GET /api/audio-analysis/events/{id}/audio`
   按服务端 `start_ms/end_ms` 生成有界 WAV，未知时间/inactive/forgotten/跨 profile 不可读。
+
+## 8. 说话人投影（下游消费，migration v27）
+
+diarization 事件本身保持上述冻结契约不变；turn 说话人标签是独立的事后投影
+`speaker_turn_map`（`run_id`/`recording_id`/`turn_id`/`speaker_scoped_id`，无向量无文本）：
+
+- 标签格式 `diar:<run_id>:<speaker>`；run id 参与标签 ⇒ 重跑永不继承身份。身份确认仍走
+  `speaker_bindings`（recording+label+revision 作用域，人工确认，绝不自动实名）。
+- 写入事务只有两个：diarization run 成功提交（与 events/active/head 原子）与 ingest
+  （修订替换/纠错后按当前 revision turns 重放）；immutable asrinput 快照与 source result
+  JSON 不被修改。新 generation 入队即清空该 recording 的投影。
+- 保守归属（`diarization.AssignSpeakers`，与 v27 迁移回填共享）：无时间、已带 ASR 标签、相交段
+  `source_kind=ambiguous`、相交 label≥2、唯一 label 并集覆盖 <50% turn 时长 → 不写行
+  （unknown），不拆 turn。
+- 读侧共享 guard：行所属 run 必须仍是 current/active/succeeded diarization run；`Query`、
+  `GetItem`、`GetCurrentTurns`、evidence 窗口、search 命中、speaker 过滤、复核证据校验与
+  brief person 取 `COALESCE(turn 标签, map 标签)`。
+- 遗忘随音频分析表一并删除；升级回填由 v27 迁移在同一事务内一次性完整执行（共享同一
+  算法，无 cap），此后不重复扫描。

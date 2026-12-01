@@ -88,34 +88,65 @@ export async function handlePutChunk(request: Request, env: Env, recordingId: st
     throw new ApiError("validation_failed", "content_sha256 does not match body bytes");
   }
 
-  const recording = await env.DB
-    .prepare("SELECT state FROM recordings WHERE owner = ? AND recording_id = ?")
-    .bind(principal.owner, recordingId)
-    .first<{ state: string }>();
-  if (!recording || recording.state === "deleted") {
-    throw new ApiError("recording_not_found", "recording does not exist for this owner");
-  }
-
-  const existing = await env.DB
-    .prepare("SELECT sha256 FROM chunks WHERE owner = ? AND recording_id = ? AND seq = ?")
-    .bind(principal.owner, recordingId, seq)
-    .first<{ sha256: string }>();
-  if (existing) {
-    if (existing.sha256 === checksum) {
-      // 同 (recording, seq) 同 sha 重放：不发新事件（契约 §5）。
-      return json({ seq, state: "committed", r2_key: r2Key(principal.owner, recordingId, seq), checksum, durable: true, duplicate: true });
+  const key = r2Key(principal.owner, recordingId, seq);
+  const ack = { seq, state: "committed", r2_key: key, checksum, durable: true };
+  const checkRecording = async (afterPut: boolean): Promise<Response | null> => {
+    const row = await env.DB.prepare(
+      "SELECT r.state, c.sha256 FROM recordings r LEFT JOIN chunks c " +
+        "ON c.owner = r.owner AND c.recording_id = r.recording_id AND c.seq = ? WHERE r.owner = ? AND r.recording_id = ?",
+    ).bind(seq, principal.owner, recordingId).first<{ state: string; sha256: string | null }>();
+    if (!row || row.state === "deleted") {
+      if (afterPut) await env.AUDIO.delete(key);
+      throw new ApiError("recording_not_found", "recording does not exist for this owner");
     }
-    throw new ApiError("conflict_checksum", "chunk already committed with different content");
-  }
-  if (recording.state === "complete") {
-    throw new ApiError("validation_failed", "recording is already complete; new chunks are rejected");
-  }
+    if (row.sha256 !== null) {
+      if (row.sha256 === checksum) return json({ ...ack, duplicate: true });
+      throw new ApiError("conflict_checksum", "chunk already committed with different content");
+    }
+    if (row.state === "complete") {
+      // Terminal state and no manifest row: no later request can commit this key.
+      if (afterPut) await env.AUDIO.delete(key);
+      throw new ApiError("validation_failed", "recording is already complete; new chunks are rejected");
+    }
+    return null;
+  };
+  const existing = await checkRecording(false);
+  if (existing) return existing;
 
   const fault = debugFault(request, env);
-  const key = r2Key(principal.owner, recordingId, seq);
-
-  // 第 1 步：R2 写（同 key 覆盖写幂等；失败可安全重试）。
-  await env.AUDIO.put(key, body);
+  let stored = await env.AUDIO.put(key, body, {
+    onlyIf: new Headers({ "If-None-Match": "*" }), sha256: checksum,
+  });
+  if (!stored) {
+    const raced = await checkRecording(true);
+    if (raced) return raced;
+    // Resume a prior R2-only write. Older objects predate the stored SHA-256 checksum.
+    const object = await env.AUDIO.head(key);
+    if (!object) throw new ApiError("internal", "chunk object disappeared during upload");
+    if (object.size !== 0) {
+      let storedSha = object.checksums.toJSON().sha256;
+      if (!storedSha) {
+        const legacy = await env.AUDIO.get(key);
+        if (!legacy || legacy.version !== object.version) throw new ApiError("internal", "chunk object changed during upload");
+        storedSha = await sha256Hex(new Uint8Array(await legacy.arrayBuffer()));
+      }
+      if (storedSha !== checksum) throw new ApiError("conflict_checksum", "chunk object already exists with different content");
+    }
+    const fence = await env.DB.prepare("SELECT uploaded_through_ms FROM orphan_gc WHERE r2_key = ?")
+      .bind(key).first<{ uploaded_through_ms: number }>();
+    if (object.size === 0 || (fence && object.uploaded.getTime() <= fence.uploaded_through_ms)) {
+      // A zero-byte marker is never valid PCM. Replace it (or refresh the same
+      // bytes claimed by an interrupted collector) only if its ETag still matches.
+      stored = await env.AUDIO.put(key, body, { onlyIf: { etagMatches: object.etag }, sha256: checksum });
+      if (!stored) {
+        const committed = await checkRecording(true);
+        if (committed) return committed;
+        throw new ApiError("internal", "chunk object changed during recovery");
+      }
+    } else {
+      stored = object;
+    }
+  }
   if (fault === "r2-after-write") throw new ApiError("internal", "injected fault: r2-after-write");
 
   // 第 2 步：D1 batch 原子写 manifest 行 + 事件行。
@@ -131,15 +162,25 @@ export async function handlePutChunk(request: Request, env: Env, recordingId: st
   };
   const statements = [
     env.DB.prepare(
-      "INSERT INTO chunks(owner, recording_id, seq, sample_offset, sample_count, bytes, duration_ms, sha256, r2_key, uploaded_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-    ).bind(principal.owner, recordingId, seq, meta.sample_offset, meta.sample_count, body.byteLength, meta.duration_ms, checksum, key, now),
+      "INSERT INTO chunks(owner, recording_id, seq, sample_offset, sample_count, bytes, duration_ms, sha256, r2_key, uploaded_at) " +
+        "SELECT owner, recording_id, ?,?,?,?,?,?,?,? FROM recordings WHERE owner = ? AND recording_id = ? AND state = 'recording' " +
+        "AND NOT EXISTS (SELECT 1 FROM orphan_gc WHERE r2_key = ? AND uploaded_through_ms >= ?) " +
+        "ON CONFLICT(owner, recording_id, seq) DO NOTHING",
+    ).bind(seq, meta.sample_offset, meta.sample_count, body.byteLength, meta.duration_ms, checksum, key, now,
+      principal.owner, recordingId, key, stored.uploaded.getTime()),
     eventStatement(env, principal.owner, "chunk.committed", recordingId, seq, payload, now),
+    env.DB.prepare("DELETE FROM orphan_gc WHERE r2_key = ? AND changes() = 1").bind(key),
   ];
   if (fault === "d1-manifest") statements[0] = env.DB.prepare(FAULT_FAILING_SQL);
   if (fault === "d1-event") statements[1] = env.DB.prepare(FAULT_FAILING_SQL);
-  await env.DB.batch(statements);
+  const [manifest] = await env.DB.batch(statements);
+  if (manifest.meta.changes === 0) {
+    const raced = await checkRecording(true);
+    if (raced) return raced;
+    throw new ApiError("internal", "chunk manifest was not committed");
+  }
 
   // 第 3 步：全部落定后才响应（response-drop 注入点在提交之后）。
   if (fault === "response-drop") throw new ApiError("internal", "injected fault: response-drop");
-  return json({ seq, state: "committed", r2_key: key, checksum, durable: true });
+  return json(ack);
 }

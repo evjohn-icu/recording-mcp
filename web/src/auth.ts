@@ -3,6 +3,7 @@ import { ApiError, authInfo, createSession, getCsrfToken, getSession, login, log
 import type { AuthInfo } from './api/types'
 import { AudioBar } from './components/AudioBar'
 import { SetupGuide } from './components/SetupGuide'
+import { onSessionExpired } from './session-state'
 
 function tokenFromInput(value: string): string {
   const text = value.trim()
@@ -65,6 +66,12 @@ export function AuthGate({ children }: AuthGateProps) {
     void (async () => { await bootstrapFromHash(); if (alive) await checkSession() })()
     return () => { alive = false }
   }, [checkSession])
+  useEffect(() => onSessionExpired(() => {
+    setAuthenticated(false); setProfile(''); sessionStorage.removeItem('recording-profile')
+    setCurrentPassword(''); setNewPassword(''); setCredential('')
+    setMessage('登录已失效，请重新登录。')
+    void readAuthInfo()
+  }), [readAuthInfo])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -96,6 +103,8 @@ export function AuthGate({ children }: AuthGateProps) {
     try {
       await request<void>('/api/profile/password', { method: 'POST', body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }) })
       setChangingPassword(false); setCsrfToken(null); setAuthenticated(false); setProfile(''); setCurrentPassword(''); setNewPassword(''); await readAuthInfo()
+      sessionStorage.removeItem('recording-profile')
+      setMessage('密码已更新，现有会话已撤销。固定 Profile 部署须更新 MEMORY_PROFILE_PASSWORD，再执行 docker compose up -d --force-recreate。原生 Worker 和 MCP 的启动环境也须更新。')
     } catch (error) { setPasswordError(error instanceof Error ? error.message : '密码修改失败') }
   }
   async function signOut() {

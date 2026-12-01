@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/asrinput"
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/retention"
 )
@@ -41,7 +42,7 @@ type Engine struct {
 	AudioDir string
 	// Transcriber is nil when --asr off: recordings park in
 	// transcription_pending instead of being silently dropped.
-	Transcriber Transcriber
+	Transcriber asrprovider.Transcriber
 	// Revision is the transcript_revision stamped onto ingested segments
 	// ("asr-v1" when empty).
 	Revision string
@@ -665,7 +666,7 @@ func (e *Engine) stitchTranscribeSettle(ctx context.Context, ev *Event, p Record
 		e.ackBestEffort(ctx, row.RecordingID, "pending")
 		return true, nil
 	}
-	results, err := e.Transcriber.Transcribe(ctx, stitched, MetaBasis{
+	results, err := e.Transcriber.Transcribe(ctx, stitched, asrprovider.MetaBasis{
 		DeviceID:          row.DeviceID,
 		RecordingID:       row.RecordingID,
 		ConversationID:    row.RecordingID,
@@ -726,7 +727,7 @@ func (e *Engine) transcribeAndSettle(ctx context.Context, ev *Event, rep *Report
 	if err != nil {
 		return false, err
 	}
-	results, err := e.Transcriber.Transcribe(ctx, *row.StitchedPath, MetaBasis{
+	results, err := e.Transcriber.Transcribe(ctx, *row.StitchedPath, asrprovider.MetaBasis{
 		DeviceID:          row.DeviceID,
 		RecordingID:       row.RecordingID,
 		ConversationID:    row.RecordingID,
@@ -815,7 +816,7 @@ func (e *Engine) sweepPendingTranscriptions(ctx context.Context, rep *Report) er
 			rep.Errors++
 			continue
 		}
-		results, err := e.Transcriber.Transcribe(ctx, p.path, MetaBasis{
+		results, err := e.Transcriber.Transcribe(ctx, p.path, asrprovider.MetaBasis{
 			DeviceID:          p.deviceID,
 			RecordingID:       p.recID,
 			ConversationID:    p.recID,

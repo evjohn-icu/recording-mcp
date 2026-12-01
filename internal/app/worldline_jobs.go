@@ -8,10 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"recordingmcp/internal/jobproto"
 	"recordingmcp/internal/process"
 )
-
-const worldlineJobStage = "worldline"
 
 type WorldlineAnalysisJob struct {
 	JobID                      string `json:"job_id"`
@@ -41,17 +40,16 @@ func (s *WorldlineService) EnqueueAnalysis(ctx context.Context, scope, requestID
 	// A retry after source edits must return the original frozen snapshot, not
 	// silently replace it with a newer corpus.
 	key := "worldline|" + scope + "|" + requestID
-	var existingID, existingPayload, existingStatus string
-	err := s.Time.Store.DB().QueryRowContext(ctx, `SELECT id,payload_json,status FROM processing_jobs WHERE idempotency_key=?`, key).Scan(&existingID, &existingPayload, &existingStatus)
+	existing, err := process.GetByIdempotencyKey(ctx, s.Time.Store.DB(), key)
 	if err == nil {
 		var frozen struct {
 			Scope     string `json:"scope"`
 			RequestID string `json:"request_id"`
 		}
-		if json.Unmarshal([]byte(existingPayload), &frozen) != nil || frozen.Scope != scope || frozen.RequestID != requestID {
+		if json.Unmarshal([]byte(existing.PayloadJSON), &frozen) != nil || frozen.Scope != scope || frozen.RequestID != requestID {
 			return WorldlineAnalysisJob{}, errors.New("stored worldline job payload is invalid")
 		}
-		return WorldlineAnalysisJob{JobID: existingID, Status: existingStatus, RequestID: requestID}, nil
+		return WorldlineAnalysisJob{JobID: existing.ID, Status: existing.Status, RequestID: requestID}, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return WorldlineAnalysisJob{}, err
@@ -99,7 +97,7 @@ func (s *WorldlineService) EnqueueAnalysis(ctx context.Context, scope, requestID
 	if err != nil {
 		return WorldlineAnalysisJob{}, err
 	}
-	id, _, err := process.Enqueue(ctx, s.Time.Store.DB(), process.Spec{Stage: worldlineJobStage, InputSnapshotID: version, IdempotencyKey: key, PayloadJSON: string(payload), MaxAttempts: 5}, time.Now().UTC())
+	id, _, err := process.Enqueue(ctx, s.Time.Store.DB(), process.Spec{Stage: jobproto.StageWorldline, InputSnapshotID: version, IdempotencyKey: key, PayloadJSON: string(payload), MaxAttempts: 5}, time.Now().UTC())
 	if err != nil {
 		return WorldlineAnalysisJob{}, err
 	}
@@ -121,14 +119,14 @@ func evidenceRefs(evidence []WorldlineEvidence) []EvidenceReference {
 // RunAnalysisJob resumes the finite pair snapshot stored with the queue row.
 func (s *WorldlineService) RunAnalysisJob(ctx context.Context, scope, requestID string) (map[string]any, error) {
 	key := "worldline|" + scope + "|" + requestID
-	var jobID, payload string
-	if err := s.Time.Store.DB().QueryRowContext(ctx, `SELECT id,payload_json FROM processing_jobs WHERE idempotency_key=? AND stage=?`, key, worldlineJobStage).Scan(&jobID, &payload); err != nil {
-		return nil, err
-	}
-	job, err := process.Get(ctx, s.Time.Store.DB(), jobID)
+	job, err := process.GetByIdempotencyKey(ctx, s.Time.Store.DB(), key)
 	if err != nil {
 		return nil, err
 	}
+	if job.Stage != jobproto.StageWorldline {
+		return nil, sql.ErrNoRows
+	}
+	jobID := job.ID
 	var frozen struct {
 		Scope             string         `json:"scope"`
 		RequestID         string         `json:"request_id"`
@@ -139,13 +137,12 @@ func (s *WorldlineService) RunAnalysisJob(ctx context.Context, scope, requestID 
 		CandidateStatus   string         `json:"semantic_candidate_status"`
 		Truncated         bool           `json:"semantic_truncated"`
 	}
-	if err := json.Unmarshal([]byte(payload), &frozen); err != nil || frozen.Scope != scope || frozen.RequestID != requestID || frozen.Version == "" || frozen.Pairs == nil {
+	if err := json.Unmarshal([]byte(job.PayloadJSON), &frozen); err != nil || frozen.Scope != scope || frozen.RequestID != requestID || frozen.Version == "" || frozen.Pairs == nil {
 		return nil, errors.New("worldline job has an invalid frozen pair snapshot")
 	}
 	if job.Status == "succeeded" {
 		var result map[string]any
-		var raw sql.NullString
-		_ = s.Time.Store.DB().QueryRowContext(ctx, `SELECT result_ref FROM processing_attempts WHERE job_id=? ORDER BY attempt DESC LIMIT 1`, jobID).Scan(&raw)
+		raw, _ := process.GetResultRef(ctx, s.Time.Store.DB(), jobID)
 		if raw.Valid && json.Unmarshal([]byte(raw.String), &result) == nil {
 			return result, nil
 		}
@@ -230,8 +227,7 @@ func (s *WorldlineService) AnalysisStatus(ctx context.Context, scope, jobID stri
 	job.RemainingPairCount = max(0, len(payload.Pairs)-job.CompletedPairCount-job.FailedPairCount)
 	job.SemanticSuggestionCount = job.CompletedPairCount
 	if job.Status == "complete" {
-		var raw sql.NullString
-		_ = s.Time.Store.DB().QueryRowContext(ctx, `SELECT result_ref FROM processing_attempts WHERE job_id=? ORDER BY attempt DESC LIMIT 1`, job.JobID).Scan(&raw)
+		raw, _ := process.GetResultRef(ctx, s.Time.Store.DB(), job.JobID)
 		var result map[string]any
 		if raw.Valid && json.Unmarshal([]byte(raw.String), &result) == nil {
 			job.SemanticStatus, _ = result["semantic_status"].(string)
@@ -273,7 +269,7 @@ func WorldlineJobStatus(ctx context.Context, db *sql.DB, scope, jobID string) (W
 	if err != nil {
 		return WorldlineAnalysisJob{}, err
 	}
-	if job.Stage != worldlineJobStage {
+	if job.Stage != jobproto.StageWorldline {
 		return WorldlineAnalysisJob{}, errors.New("job is not a worldline analysis")
 	}
 	var payload struct {

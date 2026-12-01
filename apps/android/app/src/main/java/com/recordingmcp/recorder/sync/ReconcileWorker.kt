@@ -53,17 +53,17 @@ class ReconcileWorker(context: Context, params: WorkerParameters) : CoroutineWor
                 chunkDao.updateState(row.recordingId, row.seq, resolved.name, System.currentTimeMillis())
             }
         }
+        val target = settings.pairingTarget() ?: return Result.success()
+        val eligible = allRecordings.filter { it.pairingTargetId == target.id }.map { it.recordingId }.toSet()
 
         // 3. 重新入队可重试块
         for (row in chunkDao.listRequeueable()) {
+            if (row.recordingId !in eligible) continue
             UploadScheduler.enqueueChunk(applicationContext, row.recordingId, row.seq)
         }
 
-        val token = settings.deviceToken()
-        if (token.isNullOrBlank()) return Result.success()
-
-        val api = graph.api()
         for (recording in allRecordings) {
+            val api = target.apiFor(recording.pairingTargetId) ?: continue
             when (recording.state) {
                 RecordingState.DELETE_PENDING.name -> {
                     if (deleteRemote(api, recording.recordingId)) {
@@ -104,6 +104,7 @@ class ReconcileWorker(context: Context, params: WorkerParameters) : CoroutineWor
         // 6. deleteAfterAck（无网络时云端状态拿不到，保持文件，下轮重试）
         if (settings.deleteAfterAck()) {
             for (recording in recordingDao.observeAll().first()) {
+                if (recording.pairingTargetId != target.id) continue
                 val ts = recording.transcriptionState
                 if (recording.syncedAt != null && ts != null && ts in ACKED_TRANSCRIPTION_STATES) {
                     purgeAudioFiles(recording.recordingId)

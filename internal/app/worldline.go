@@ -896,6 +896,9 @@ func (s *WorldlineService) Feedback(ctx context.Context, scope string, req World
 		return "", err
 	}
 	id := "wl-feedback-" + shortHash(scope+"\x00"+req.ExpectedVersion+"\x00"+string(data))
+	if req.Action == "change" {
+		id = "wl-change-" + shortHash(scope+"\x00"+req.ExpectedVersion+"\x00"+string(data))
+	}
 	events, err := s.Time.History(ctx, scope)
 	if err != nil {
 		return "", err
@@ -917,7 +920,11 @@ func (s *WorldlineService) Feedback(ctx context.Context, scope string, req World
 				return currentVersion, err
 			}
 		}
-		return s.appendRealityChange(ctx, scope, req, allTopics)
+		if _, err := s.appendRealityChange(ctx, scope, req, allTopics); err != nil {
+			return currentVersion, err
+		}
+		_, _, version, err := s.project(ctx, scope)
+		return version, err
 	}
 	if req.Action == "correct" {
 		claim := findWorldlineClaim(allTopics, req.TargetClaimID)

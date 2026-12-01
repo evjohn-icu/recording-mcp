@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"recordingmcp/internal/audioanalysis"
-	"recordingmcp/internal/cloudsync"
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/ingest"
 	"recordingmcp/internal/memory"
 	"recordingmcp/internal/process"
@@ -144,7 +144,7 @@ func newWorkerAudioEnv(t *testing.T, decoder ingest.Decoder, audioCfg *audioanal
 	svc, err := ingest.New(ingest.Config{
 		Store: store, DB: db, AudioDir: audioDir,
 		Decoder:       decoder,
-		Transcription: cloudsync.FixtureTranscriber{},
+		Transcription: asrprovider.FixtureTranscriber{},
 		ASRProvider:   "fixture", TranscriptRevision: ingest.DefaultTranscriptRevision,
 		Audio: audioCfg,
 	})

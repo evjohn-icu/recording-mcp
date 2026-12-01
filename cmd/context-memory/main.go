@@ -24,7 +24,7 @@ import (
 	"recordingmcp/internal/decision"
 	"recordingmcp/internal/mcpserver"
 	"recordingmcp/internal/memory"
-	"recordingmcp/internal/pipeline"
+	"recordingmcp/internal/memorylink"
 	"recordingmcp/internal/plane"
 	"recordingmcp/internal/profile"
 	"recordingmcp/internal/projection"
@@ -241,7 +241,7 @@ type ListConsolidationsInput struct {
 	Limit          int    `json:"limit,omitempty"`
 }
 
-func memoryLinkView(l pipeline.MemoryLink) MemoryLinkView {
+func memoryLinkView(l memorylink.MemoryLink) MemoryLinkView {
 	return MemoryLinkView{
 		LinkID: l.ID, FromKind: l.FromKind, FromID: l.FromID, FromTitle: l.FromTitle,
 		ToKind: l.ToKind, ToID: l.ToID, ToTitle: l.ToTitle, Relation: l.Relation,
@@ -341,7 +341,7 @@ func newServer(store *memory.Store, svc *app.Service, trail decisionTrailBuilder
 			if e := json.Unmarshal(req.Params.Arguments, &normalized); e != nil {
 				return nil, memory.IngestReport{}, e
 			}
-			r, e := store.IngestTranscript(ctx, normalized)
+			r, e := svc.IngestTranscript(ctx, normalized)
 			return nil, r, e
 		})
 	}
@@ -426,54 +426,12 @@ func newServer(store *memory.Store, svc *app.Service, trail decisionTrailBuilder
 			}
 			req.Kinds = append(req.Kinds, projection.Kind(strings.TrimSpace(k)))
 		}
-		// With a query, one small hybrid retrieval narrows the projection to
-		// the conversations/topics the query actually reaches. The retrieval
-		// runs INSIDE the caller's explicit scope, so the resulting coverage can
-		// only narrow a pinned conversation/topic, never widen or replace it.
-		// An unavailable semantic backend only makes this path lexical; the
-		// projection itself still runs.
-		if strings.TrimSpace(in.Query) != "" {
-			buildReq := contextbuild.Request{
-				Purpose:  "current_context",
-				Query:    in.Query,
-				MaxItems: 12,
-				MaxBytes: 16000,
-			}
-			if in.ConversationID != "" {
-				buildReq.ConversationID = in.ConversationID
-			}
-			if in.TopicID != "" {
-				buildReq.TopicIDs = []string{in.TopicID}
-			}
-			pkg, e := svc.BuildContext(ctx, buildReq)
-			if e != nil {
-				return nil, projection.Result{}, e
-			}
-			// The no-hits signal must come from the query-driven branches
-			// (lexical + semantic), not from the item list or the coverage: a
-			// pinned conversation adds its own items and always lands in
-			// coverage, so both would hide "your query recalled nothing".
-			queryHits := len(pkg.Trace.Lexical.HitIDs) + len(pkg.Trace.Semantic.HitIDs)
-			if queryHits == 0 {
-				result, e := projection.Build(ctx, store, store.DB(), req)
-				if e != nil {
-					return nil, projection.Result{}, e
-				}
-				result.Unresolved = append(result.Unresolved, projection.Unresolved{
-					Reason: "no_retrieval_hits",
-					Detail: fmt.Sprintf("neither the lexical nor the semantic branch recalled anything for query %q; the projection runs under the requested filters and reports why", in.Query),
-				})
-				return nil, result, nil
-			}
-			req.ConversationIDs = pkg.Coverage.Conversations
-			req.TopicIDs = pkg.Coverage.TopicIDs
-		}
-		result, e := projection.Build(ctx, store, store.DB(), req)
+		result, e := svc.CurrentContext(ctx, in.Query, req)
 		return nil, result, e
 	})
 	mcp.AddTool(s, read("list_memory_links", "列出话题之间的记忆关联（proposed 建议 / confirmed 已确认 / rejected 已拒绝），可按状态与话题过滤；返回端点标题、理由、证据轮次与置信度，用于人工复核和避免重复提议。"), func(ctx context.Context, _ *mcp.CallToolRequest, in ListMemoryLinksInput) (*mcp.CallToolResult, MemoryLinkList, error) {
 		switch in.Status {
-		case "", pipeline.LinkStatusProposed, pipeline.LinkStatusConfirmed, pipeline.LinkStatusRejected:
+		case "", memorylink.LinkStatusProposed, memorylink.LinkStatusConfirmed, memorylink.LinkStatusRejected:
 		default:
 			return nil, MemoryLinkList{}, fmt.Errorf("status must be proposed, confirmed, rejected or empty")
 		}
@@ -484,7 +442,7 @@ func newServer(store *memory.Store, svc *app.Service, trail decisionTrailBuilder
 		if limit > 200 {
 			limit = 200
 		}
-		links, e := pipeline.ListLinks(ctx, store.DB(), pipeline.LinkFilter{Status: in.Status, TopicID: in.TopicID, Limit: limit})
+		links, e := svc.ListMemoryLinks(ctx, memorylink.LinkFilter{Status: in.Status, TopicID: in.TopicID, Limit: limit})
 		if e != nil {
 			return nil, MemoryLinkList{}, e
 		}
@@ -499,7 +457,7 @@ func newServer(store *memory.Store, svc *app.Service, trail decisionTrailBuilder
 			if strings.TrimSpace(in.LinkID) == "" {
 				return nil, MemoryLinkView{}, fmt.Errorf("link_id is required")
 			}
-			l, e := pipeline.ReviewLink(ctx, store.DB(), in.LinkID, in.Action)
+			l, e := svc.ReviewMemoryLink(ctx, in.LinkID, in.Action)
 			if e != nil {
 				return nil, MemoryLinkView{}, e
 			}
@@ -552,7 +510,10 @@ func newServer(store *memory.Store, svc *app.Service, trail decisionTrailBuilder
 			if revision == "" {
 				return nil, memory.SpeakerBinding{}, fmt.Errorf("transcript_revision is required")
 			}
-			b, e := store.ProposeSpeakerBinding(ctx, recordingID, speakerScopedID, revision, in.EvidenceTurnIDs, in.Model)
+			// Same business rules as the HTTP entrypoint: the service (and
+			// below it the store transaction) requires non-empty evidence from
+			// the recording's active transcript revision.
+			b, e := svc.ProposeSpeakerBinding(ctx, recordingID, speakerScopedID, revision, in.EvidenceTurnIDs, in.Model)
 			return nil, b, e
 		})
 		mcp.AddTool(s, write("review_speaker_binding", "复核一条说话人绑定。confirm 需要 person_id，接受 proposed 绑定；reject 拒绝 proposed 或 confirmed 绑定；revoke 撤回已 confirmed 绑定。动作大小写不敏感，对同一目标状态幂等，且只改状态、不删除历史。"), func(ctx context.Context, _ *mcp.CallToolRequest, in ReviewSpeakerBindingInput) (*mcp.CallToolResult, memory.SpeakerBinding, error) {
@@ -574,13 +535,13 @@ func newServer(store *memory.Store, svc *app.Service, trail decisionTrailBuilder
 				if personID == "" {
 					return nil, memory.SpeakerBinding{}, fmt.Errorf("person_id is required for confirm")
 				}
-				b, e := store.ConfirmSpeakerBinding(ctx, bindingID, personID, reviewer)
+				b, e := svc.ConfirmSpeakerBinding(ctx, bindingID, personID, reviewer)
 				return nil, b, e
 			case "reject":
-				b, e := store.RejectSpeakerBinding(ctx, bindingID, reviewer, in.Note)
+				b, e := svc.RejectSpeakerBinding(ctx, bindingID, reviewer, in.Note)
 				return nil, b, e
 			case "revoke":
-				b, e := store.RevokeSpeakerBinding(ctx, bindingID, reviewer, in.Note)
+				b, e := svc.RevokeSpeakerBinding(ctx, bindingID, reviewer, in.Note)
 				return nil, b, e
 			default:
 				return nil, memory.SpeakerBinding{}, fmt.Errorf("action must be confirm, reject or revoke")
@@ -683,23 +644,24 @@ func main() {
 		log.Fatal(e)
 	}
 	defer store.Close()
-	// The event-archive prototype shares this database file: its immutable
-	// events table is disjoint from the memory schema, so one MCP server
-	// carries both tool families. (With --db :memory: each connection is its
-	// own database, so the event family sees an empty archive.)
-	// Profile mode stores events in the profile's own plane, never inside the
-	// memory database. Legacy databases keep the shared-file prototype.
-	scope, eventsPath := "local", *db
+	// Profile mode owns its plane; legacy Web and MCP share one sidecar.
+	scope, eventsPath := "local", ""
 	if profileCLI.Selected() {
 		scope, eventsPath, e = profileCLI.WorldlinePlane(*db, "")
 		if e != nil {
 			log.Fatal(e)
 		}
 	}
-	events, e := plane.Open(eventsPath)
+	var events *plane.Service
+	if profileCLI.Selected() {
+		events, e = plane.Open(eventsPath)
+	} else {
+		events, e = plane.OpenLegacy(context.Background(), *db, app.New(store, nil, nil, "").RetainedLegacyEvents)
+	}
 	if e != nil {
 		log.Fatal(e)
 	}
+	defer events.Close()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	var rerank contextbuild.Reranker
@@ -751,7 +713,11 @@ func main() {
 	decisionSvc := &app.DecisionTrailService{Worldline: worldlineSvc, Time: timeSvc}
 	trail := &scopedDecisionTrail{inner: decisionSvc, scope: scope}
 	srv := newServer(store, svc, trail, *readOnly)
-	mcpserver.Register(srv, events, nil, *readOnly)
+	if profileCLI.Selected() {
+		mcpserver.RegisterScoped(srv, events, nil, *readOnly, scope)
+	} else {
+		mcpserver.Register(srv, events, nil, *readOnly)
+	}
 	if e = srv.Run(ctx, &mcp.StdioTransport{}); e != nil && ctx.Err() == nil {
 		log.Fatal(e)
 	}

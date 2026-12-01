@@ -25,7 +25,7 @@ ANDROID_HOME=$HOME/Android/Sdk ./gradlew :app:testDebugUnitTest
 ANDROID_HOME=$HOME/Android/Sdk ./gradlew :app:assembleDebug       # 产物 app/build/outputs/apk/debug/app-debug.apk
 ```
 
-本轮以 JDK 17、Android SDK 37.0 和 build-tools 36.0.0 执行 `:app:testDebugUnitTest :app:assembleDebug`。57 个 JVM 单测全部通过，生成的 APK 为 12,896,644 字节，SHA-256 为 `c7086ed8c047f94bdd7a2fe705a3c9a40eb413949f0536003f5fdc28f56fa36d`。
+早期构建曾通过 57 个 JVM 单测；本次配对目标隔离修复已通过 65 个 JVM 单测与 `:app:assembleDebug`。这些检查不表示 Android 真机录音、网络切换或扫码矩阵已验证，命令和边界见[验证记录](implementation-validation.md)。
 
 ## 版本与已知偏差（相对计划）
 
@@ -78,9 +78,14 @@ app/src/main/java/com/recordingmcp/recorder/
 1. 管理员在服务端 `POST /v1/admin/pairing-codes` 签发 32 位 base32 配对码（TTL 默认 15 min，一次性）。
 2. Web `/settings#pairing` 输入采集服务 HTTPS origin（不是本地 Web 地址）和裸码/签发 JSON，本地生成二维码；管理 token 仍只在终端使用。二维码包装仅含 `kind`、`v`、`server`、`code`，不属于 ingest-v1 报文；共享合成边缘案例见 `fixtures/pairing/qr-v1.json`。
 3. 未配对 App 可扫码或手填。扫码只预填服务地址和一次性码，显示“尚未连接”的确认卡；用户点击“配对”才向当前草稿地址发 `POST /v1/devices/pair`。取消、拒绝相机或无效二维码保留手填草稿；不会自动消费或重试一次性码。到期与已消费由服务端判断。
-4. 配对成功后一次 SharedPreferences 更新原子保存地址、设备 ID 与 token；已配对地址只读。先“撤销本地凭据”才能换地址，云端设备仍须管理面另行撤销。失败不保存候选地址，输入保留供处理。APK 内不含 ASR key、管理 token 或 R2 凭据。
+4. 配对成功后一次 SharedPreferences 更新保存地址、设备 ID、token 与新配对代次；已配对地址只读。先“撤销本地凭据”才能换地址，云端设备仍须管理面另行撤销。失败不保存候选地址，输入保留供处理。APK 内不含 ASR key、管理 token 或 R2 凭据。
 
 手填保留完整配对码草稿，不截断粘贴内容。提交前与扫码复用完整 32 位 base32 校验，只规范化首尾空白与字母大小写；超长、短码或内部非法字符会禁用“配对”并提示修正。
+
+Room schema v2 在录音行持久化配对目标身份，所有分块、finish、GET/DELETE 对账都沿用所属录音的身份。
+重新配对后，旧目标与未知目标的历史录音暂停上传及云端操作，不会自动迁入新服务器；文件保留，可导出。
+未配对时创建的录音也不自动归入未来配对。已开始的网络操作固定使用原地址和 token，后续配对变化不会替换其凭据。
+v1→v2 迁移只在升级时仍保留完整旧配对、且未产生新代次时为旧行绑定该目标；否则保留未知归属并暂停。
 
 ## 权限与隐私
 

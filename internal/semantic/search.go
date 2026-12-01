@@ -70,10 +70,8 @@ func (r *SQLiteRetriever) Describe() string {
 	return fmt.Sprintf("%s/%s@%d", r.Provider.ID(), r.Provider.Model(), r.Provider.Dims())
 }
 
-// Ready reports whether at least one embedding row exists for the configured
-// provider/model/dims. An empty index is not an error; it means the semantic
-// branch must degrade. A SQL failure is an error: a broken database must not
-// look like an empty index.
+// Ready checks for a current, non-ambient vector with matching content. It
+// reads no vector blobs and stops at the first usable artifact.
 func (r *SQLiteRetriever) Ready(ctx context.Context) (bool, error) {
 	if r == nil || r.DB == nil || r.Provider == nil {
 		return false, nil
@@ -81,14 +79,21 @@ func (r *SQLiteRetriever) Ready(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	var n int
-	if err := r.DB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM memory_embeddings WHERE provider_id=? AND model_id=? AND dims=?`,
-		r.Provider.ID(), r.Provider.Model(), r.Provider.Dims(),
-	).Scan(&n); err != nil {
+	rows, err := r.DB.QueryContext(ctx, readinessSQL, r.Provider.ID(), r.Provider.Model(), r.Provider.Dims(), "", "")
+	if err != nil {
 		return false, fmt.Errorf("semantic: readiness probe: %w", err)
 	}
-	return n > 0, nil
+	defer rows.Close()
+	for rows.Next() {
+		var content, sum string
+		if err := rows.Scan(&content, &sum); err != nil {
+			return false, err
+		}
+		if sha256hex(content) == sum {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // Search embeds the query and returns the closest current, non-ambient
@@ -209,6 +214,10 @@ WHERE e.provider_id=? AND e.model_id=? AND e.dims=?
   AND (?='' OR e.conversation_id=?)
   AND (e.kind<>'turn' OR EXISTS(SELECT 1 FROM turns t WHERE t.id=e.artifact_id AND ` + memory.CurrentTurnPredicate("t") + ` AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient')))
   AND (e.kind<>'note' OR EXISTS(SELECT 1 FROM notes n WHERE n.id=e.artifact_id AND NOT ` + memory.NoteStalePredicate("n") + ` AND NOT EXISTS(SELECT 1 FROM note_evidence ne JOIN turn_classes tc ON tc.turn_id=ne.turn_id WHERE ne.note_id=n.id AND ne.ordinal=0 AND tc.class='ambient')))`
+
+var readinessSQL = `SELECT CASE e.kind
+ WHEN 'note' THEN (SELECT n.summary FROM notes n WHERE n.id=e.artifact_id)
+ WHEN 'turn' THEN (SELECT t.content FROM turns t WHERE t.id=e.artifact_id) END, e.content_sha256 ` + candidateSQL[strings.Index(candidateSQL, "FROM memory_embeddings e"):]
 
 func kindAllowed(kind string, kinds []string) bool {
 	if len(kinds) == 0 {

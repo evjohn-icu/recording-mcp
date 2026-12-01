@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"recordingmcp/internal/asrprovider"
 	"recordingmcp/internal/asrstream"
 	"recordingmcp/internal/cloudsync"
 	"recordingmcp/internal/memory"
@@ -149,18 +150,18 @@ func run(args []string) error {
 
 // buildTranscriber selects the transcriber; --asr doubao without an API key
 // is a hard error, never a silent downgrade.
-func buildTranscriber(o *options) (cloudsync.Transcriber, error) {
+func buildTranscriber(o *options) (asrprovider.Transcriber, error) {
 	switch o.asr {
 	case "off":
 		return nil, nil
 	case "fixture":
-		return cloudsync.FixtureTranscriber{}, nil
+		return asrprovider.FixtureTranscriber{}, nil
 	case "doubao":
 		key := os.Getenv(o.keyEnv)
 		if key == "" {
 			return nil, fmt.Errorf("--asr doubao requires env %s", o.keyEnv)
 		}
-		return cloudsync.DoubaoTranscriber{
+		return asrprovider.DoubaoTranscriber{
 			APIKey:        key,
 			Endpoint:      o.endpoint,
 			ResourceID:    o.resourceID,

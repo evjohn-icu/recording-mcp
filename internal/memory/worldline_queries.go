@@ -166,7 +166,7 @@ func (s *Store) CurrentTurnSource(ctx context.Context, turnID string) (CurrentTu
 // guard behind worldline change evidence. An unset label resolves to the
 // empty string and never matches a projection.
 func (s *Store) CurrentSpeakerAtRevision(ctx context.Context, turnID, revision string) (recordingID, speakerScopedID string, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT t.recording_id,t.speaker_scoped_id FROM turns t JOIN attachment_turns at ON at.turn_id=t.id JOIN source_attachments a ON a.id=at.attachment_id AND a.active=1 WHERE t.id=? AND a.transcript_revision=? AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient')`, turnID, revision).
+	err = s.db.QueryRowContext(ctx, `SELECT t.recording_id,COALESCE(t.speaker_scoped_id,'') FROM turns t JOIN attachment_turns at ON at.turn_id=t.id JOIN source_attachments a ON a.id=at.attachment_id AND a.active=1 WHERE t.id=? AND a.transcript_revision=? AND NOT EXISTS(SELECT 1 FROM turn_classes tc WHERE tc.turn_id=t.id AND tc.class='ambient')`, turnID, revision).
 		Scan(&recordingID, &speakerScopedID)
 	return recordingID, speakerScopedID, err
 }

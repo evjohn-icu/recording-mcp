@@ -71,8 +71,7 @@
       "person_id": "person:curator",
       "confirm": true,
       "evidence_turn_refs": [
-        {"segment_id": "seg-relocation", "transcript_revision": "rev-1", "turn_id": "utt-1"},
-        {"segment_id": "seg-relocation", "transcript_revision": "rev-1", "turn_id": "utt-2"}
+        {"segment_id": "seg-relocation", "transcript_revision": "rev-1", "turn_id": "utt-1"}
       ]
     }
   ],
